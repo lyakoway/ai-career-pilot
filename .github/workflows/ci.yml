@@ -38,7 +38,8 @@ jobs:
       PGPASSWORD: postgres
     services:
       postgres:
-        image: postgres:16
+        # ECR Public mirror: Docker Hub rate limit ломал pull на shared runners
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -51,7 +52,7 @@ jobs:
           --health-timeout 3s
           --health-retries 12
       redis:
-        image: redis:7
+        image: public.ecr.aws/docker/library/redis:7
         ports:
           - 6379:6379
         options: >-
