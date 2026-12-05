@@ -3,7 +3,7 @@
 DB_ADMIN_URL ?= postgresql://postgres:postgres@localhost:5432/careerpilot
 CP_MIGRATIONS_DATABASE_URL ?= postgresql+asyncpg://cp_migrations:cp_migrations@localhost:5432/careerpilot
 
-.PHONY: help install lock lint fmt type test up down ps logs bootstrap migrate migrate-down provision-owner openapi storage-bootstrap
+.PHONY: help install lock lint fmt type test check up down ps logs bootstrap migrate migrate-down provision-owner openapi storage-bootstrap
 
 help: ## Показать список целей
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -25,6 +25,9 @@ type: ## mypy (app, strict)
 
 test: ## pytest
 	cd backend && uv run pytest
+
+check: ## lint + type + test одним прогоном (нужны PG/MinIO для test)
+	cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
 
 up: ## docker compose up -d (api/db/redis, с build)
 	docker compose -f docker/docker-compose.yml up -d --build
