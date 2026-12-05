@@ -59,6 +59,18 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 12
+      minio:
+        image: minio/minio
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "mc ready local"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
     defaults:
       run:
         working-directory: backend

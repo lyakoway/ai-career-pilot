@@ -3,7 +3,7 @@
 DB_ADMIN_URL ?= postgresql://postgres:postgres@localhost:5432/careerpilot
 CP_MIGRATIONS_DATABASE_URL ?= postgresql+asyncpg://cp_migrations:cp_migrations@localhost:5432/careerpilot
 
-.PHONY: help install lock lint fmt type test up down ps logs bootstrap migrate migrate-down provision-owner openapi
+.PHONY: help install lock lint fmt type test up down ps logs bootstrap migrate migrate-down provision-owner openapi storage-bootstrap
 
 help: ## Показать список целей
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -40,6 +40,9 @@ logs: ## Логи сервисов compose (follow)
 
 openapi: ## Сгенерировать backend/openapi.json (детерминированно)
 	cd backend && uv run python scripts/export_openapi.py openapi.json
+
+storage-bootstrap: ## Создать bucket + SSE-S3 (идемпотентно; требует запущенного MinIO)
+	cd backend && uv run python scripts/storage_bootstrap.py
 
 bootstrap: ## Накатить bootstrap.sql (роли cp_app/cp_migrations) на запущенный db
 	psql "$(DB_ADMIN_URL)" -f backend/docker/db/bootstrap.sql

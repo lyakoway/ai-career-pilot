@@ -60,6 +60,14 @@ class Settings(BaseSettings):
     llm_roles__extraction: str = "mock:mock-extractor-v1"
     llm_debug_content: bool = False
 
+    # --- S3/MinIO (Stage 2; SECURITY §4: приватный bucket, SSE, presign TTL <= 900) ---
+    storage_endpoint: str = "http://localhost:9000"
+    storage_access_key: str = "minioadmin"
+    storage_secret_key: str = "minioadmin"
+    storage_bucket: str = "careerpilot-private"
+    storage_region: str = "us-east-1"
+    storage_presign_ttl: int = Field(default=900, gt=0)
+
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
@@ -109,6 +117,9 @@ class Settings(BaseSettings):
             msg = f"Unknown CP_* environment variables: {unknown}"
             raise ValueError(msg)
         self._validate_llm_roles()
+        if self.storage_presign_ttl > 900:
+            msg = "CP_STORAGE_PRESIGN_TTL must be <= 900 seconds (SECURITY §4)"
+            raise ValueError(msg)
         if self.is_production:
             if not self.cookie_secure:
                 msg = "CP_COOKIE_SECURE=false is forbidden in production"
@@ -118,6 +129,13 @@ class Settings(BaseSettings):
                 if value.startswith(_DEV_PLACEHOLDER_PREFIX):
                     msg = f"{field_name} must not use a dev placeholder in production"
                     raise ValueError(msg)
+            for field_name in ("storage_access_key", "storage_secret_key"):
+                if getattr(self, field_name) in ("minioadmin", "", None):
+                    msg = f"{field_name} must be set in production"
+                    raise ValueError(msg)
+            if self.storage_endpoint.startswith("http://"):
+                msg = "CP_STORAGE_ENDPOINT must use https in production"
+                raise ValueError(msg)
         return self
 
 

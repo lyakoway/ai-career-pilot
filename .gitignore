@@ -38,3 +38,4 @@ docker/volumes/
 exports/
 backend/openapi.run*.json
 backend/.testpg/
+backend/.miniodata/

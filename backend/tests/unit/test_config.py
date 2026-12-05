@@ -49,7 +49,13 @@ def test_defaults_are_applied(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_log_format_json_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = make_settings(monkeypatch, CP_APP_ENV="production")
+    settings = make_settings(
+        monkeypatch,
+        CP_APP_ENV="production",
+        CP_STORAGE_ACCESS_KEY="AKIAPROD",
+        CP_STORAGE_SECRET_KEY="prod-secret-key",
+        CP_STORAGE_ENDPOINT="https://s3.example.com",
+    )
     assert settings.is_production
     assert settings.resolved_log_format == "json"
 
@@ -93,6 +99,9 @@ def test_production_rejects_dev_placeholder_secrets(
             monkeypatch,
             CP_APP_ENV="production",
             CP_JWT_SECRET="change-me-some-long-placeholder-secret-value-1234",
+            CP_STORAGE_ACCESS_KEY="AKIAPROD",
+            CP_STORAGE_SECRET_KEY="prod-secret-key",
+            CP_STORAGE_ENDPOINT="https://s3.example.com",
         )
 
 
