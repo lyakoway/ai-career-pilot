@@ -60,18 +60,6 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 12
-      minio:
-        image: minio/minio
-        ports:
-          - 9000:9000
-        options: >-
-          --health-cmd "mc ready local"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 12
-        env:
-          MINIO_ROOT_USER: minioadmin
-          MINIO_ROOT_PASSWORD: minioadmin
     defaults:
       run:
         working-directory: backend
@@ -92,10 +80,10 @@ jobs:
         run: |
           CP_MIGRATIONS_DATABASE_URL=postgresql+asyncpg://cp_migrations:cp_migrations@localhost:5432/careerpilot_migrate uv run alembic upgrade head
           CP_MIGRATIONS_DATABASE_URL=postgresql+asyncpg://cp_migrations:cp_migrations@localhost:5432/careerpilot_migrate uv run alembic downgrade base
-      - name: Bootstrap MinIO bucket (SSE best-effort on dev MinIO)
-        run: uv run python scripts/storage_bootstrap.py
-        env:
-          CP_STORAGE_ENDPOINT: http://localhost:9000
+      # MinIO service убран из CI: Docker Hub rate limit стабильно ломал pull на
+      # shared runners (ci #11/#12/#17), не-Docker-Hub зеркала MinIO нет, а
+      # dl.min.io отдаёт 410. Storage-integration тесты сами уходят в skip без
+      # MinIO и проверяются локально на реальном MinIO 9010 (см. AGENTS.md).
       - run: uv run pytest --cov=app --cov-report=term-missing
 
   openapi:
