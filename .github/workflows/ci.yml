@@ -120,7 +120,7 @@ jobs:
           uv run python scripts/export_openapi.py openapi.run1.json
           uv run python scripts/export_openapi.py openapi.run2.json
           cmp openapi.run1.json openapi.run2.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: openapi
           path: backend/openapi.run1.json
