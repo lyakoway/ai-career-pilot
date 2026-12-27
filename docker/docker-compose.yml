@@ -8,10 +8,19 @@ services:
     build:
       context: ../backend
     ports:
-      - "8000:8000"
+      # Хост-порт настраивается: на машине разработки 8000 может быть занят другим
+      # проектом (AGENTS.md: чужие процессы не трогаем) — тогда CP_API_HOST_PORT=8010 make up
+      - "${CP_API_HOST_PORT:-8000}:8000"
     env_file:
       - path: ../backend/.env
         required: false
+    # Хосты зависимостей внутри сети compose. `environment` приоритетнее `env_file`:
+    # в backend/.env остаются localhost-значения для запуска api на хосте (uvicorn).
+    environment:
+      CP_DATABASE_URL: postgresql+asyncpg://cp_app:cp_app@db:5432/careerpilot
+      CP_MIGRATIONS_DATABASE_URL: postgresql+asyncpg://cp_migrations:cp_migrations@db:5432/careerpilot
+      CP_REDIS_URL: redis://redis:6379/0
+      CP_STORAGE_ENDPOINT: http://minio:9000
     depends_on:
       db:
         condition: service_healthy
@@ -52,6 +61,8 @@ services:
       retries: 12
     restart: unless-stopped
 
+  # ИЗВЕСТНАЯ ПРОБЛЕМА (D-3 в docs/plan/README.md): образ minio/minio удалён с Docker Hub,
+  # а `mc ready local` больше не работает (mc нет в образе). Патч готовится отдельно (5.4).
   # Stage 2 (STAGE_2_PLAN §11): приватное хранилище резюме.
   # Если 9000/9001 заняты — смените на 9010/9011 (+ CP_STORAGE_ENDPOINT).
   minio:

@@ -2,7 +2,7 @@
 
 AI-powered Career Assistant: агрегация вакансий из разрешённых источников, объяснимый матчинг с профилем, подготовка материалов отклика (адаптированное резюме, cover letter, ответы) с проверкой фактической достоверности. Принцип продукта — **Prepare, not Send**: система готовит, человек проверяет и отправляет сам.
 
-**Статус:** Stage 0 (проектирование) завершён. Реализация кода ещё не начата — см. [docs/ROADMAP.md](docs/ROADMAP.md), Stage 1.
+**Статус:** Stage 0 (проектирование) и Stage 1 (foundation: аутентификация, CI, инфраструктура) завершены. Stage 2 (Resume Intelligence + Career Profile) в работе: готовы LLM-инфраструктура, схема домена и S3/MinIO-хранилище; далее — загрузка резюме, Profile Analyzer, Facts/Profiles API. Этапы — [docs/ROADMAP.md](docs/ROADMAP.md), порядок исполнения — [docs/plan/](docs/plan/README.md).
 
 ## Документация
 
@@ -19,10 +19,13 @@ AI-powered Career Assistant: агрегация вакансий из разре
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Этапы разработки Stage 1–8 |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Архитектурные решения (ADR-001…021) |
 | [docs/STAGE_0_1_AUDIT.md](docs/STAGE_0_1_AUDIT.md) | Аудит согласованности Stage 0.1: противоречия, исправления, открытые вопросы |
+| [docs/STAGE_1_PLAN.md](docs/STAGE_1_PLAN.md) | План Stage 1 (foundation), Accepted v1.2 |
+| [docs/STAGE_2_PLAN.md](docs/STAGE_2_PLAN.md) | План Stage 2 (Resume Intelligence + Career Profile), Accepted v1.1 |
+| [docs/plan/](docs/plan/README.md) | План усиления проекта: карточки-ТЗ, порядок, решения владельца |
 
-## Планируемый стек
+## Стек
 
-Python 3.12 · FastAPI · SQLAlchemy 2 · PostgreSQL 16 + pgvector · Celery + Redis · LangGraph · Langfuse (fail-open observability) · S3/MinIO · React + TypeScript + Vite · Docker Compose.
+Реализовано: Python 3.12 · FastAPI · Pydantic v2 · SQLAlchemy 2 (async) · Alembic · PostgreSQL 16 · Redis · S3/MinIO · GitHub Actions CI. По плану (дальнейшие этапы): pgvector · Celery · LangGraph · Langfuse · React + TypeScript + Vite.
 
 ## Backend: запуск и проверка (Stage 1)
 
@@ -43,6 +46,8 @@ make bootstrap                            # роли cp_app / cp_migrations (boo
 make migrate                              # alembic upgrade head под cp_migrations
 make provision-owner EMAIL=owner@example.com PASSWORD='Str0ng-Passw0rd!'
 ```
+
+Если порты 8000/9000/9001 заняты другими проектами — не останавливайте чужие процессы (AGENTS.md): задайте свой хост-порт `CP_API_HOST_PORT=8010 make up`; порты MinIO в compose меняются на 9010/9011 вместе с `CP_STORAGE_ENDPOINT`.
 
 Пароль для `provision-owner` можно передать и через `CP_OWNER_PASSWORD` (аргумент приоритетнее). Скрипт идемпотентен по email: повторный запуск откажет с диагностикой (exit 1); слабый пароль — exit 2.
 
@@ -81,6 +86,8 @@ curl -s http://localhost:8000/api/v1/users/me -H 'Authorization: Bearer eyJ...'
 | `make type` | `mypy --strict` (app/) |
 | `make test` | pytest: unit + integration (нужна PG, см. ниже) |
 | `make testenv-up` / `down` / `status` | поднять / остановить / проверить СВОИ тестовые PG+MinIO (порты 5434, 9010) |
+| `make check` | lint + type + test одним прогоном |
+| `make storage-bootstrap` | создать приватный bucket + SSE-S3 в MinIO (идемпотентно) |
 | `make openapi` | детерминированная генерация `backend/openapi.json` |
 | `make logs` / `make ps` / `make down` | логи / статус / остановка compose |
 | `make migrate-down` | откат миграций до base (осторожно: схема удаляется) |
