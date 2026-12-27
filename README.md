@@ -80,22 +80,30 @@ curl -s http://localhost:8000/api/v1/users/me -H 'Authorization: Bearer eyJ...'
 | `make fmt` | `ruff format` + autofix |
 | `make type` | `mypy --strict` (app/) |
 | `make test` | pytest: unit + integration (нужна PG, см. ниже) |
+| `make testenv-up` / `down` / `status` | поднять / остановить / проверить СВОИ тестовые PG+MinIO (порты 5434, 9010) |
 | `make openapi` | детерминированная генерация `backend/openapi.json` |
 | `make logs` / `make ps` / `make down` | логи / статус / остановка compose |
 | `make migrate-down` | откат миграций до base (осторожно: схема удаляется) |
 
-### Интеграционные тесты без Docker
+### Тестовое окружение без Docker
 
-Если Docker недоступен, поднимите локальные PostgreSQL 16 и Redis и укажите URL:
+Проект держит **собственные** тестовые сервисы на фиксированных портах (AGENTS.md):
+PostgreSQL 16 — **5434** (кластер `backend/.testpg`), MinIO — **9010/9011** (данные
+`backend/.miniodata`). Чужие процессы на других портах (5432, 5433, 8000) скрипт
+не трогает: занятый порт → остановка с диагностикой.
 
 ```bash
-export CP_TEST_DATABASE_URL="postgresql://postgres@127.0.0.1:5434/careerpilot_test"
-# опционально (выводятся из админского URL, если не заданы):
-#   CP_TEST_APP_DATABASE_URL         — роль cp_app (реальные GRANT-тесты)
-#   CP_TEST_MIGRATIONS_DATABASE_URL  — роль cp_migrations (миграции)
+make testenv-init     # один раз: initdb кластера + БД careerpilot_test (нужны бинарники PG)
+make testenv-up       # старт PG 5434 + MinIO 9010/9011
+make testenv-status   # что слушает порты
+make test             # pytest (CP_TEST_DATABASE_URL подставляется автоматически)
+make testenv-down     # остановить СВОИ сервисы после прогона
 ```
 
-Тесты сами применяют `bootstrap.sql`, приводят базу к head и чистят таблицы между тестами. Конвенция проекта: локальный тестовый PG — порт **5434** (5433 занят соседним проектом), кластер в `backend/.testpg` (gitignored), бинарии [EDB](https://www.enterprisedb.com/download-postgresql-binaries) в `/tmp/pg16`. В CI используются services-контейнеры (postgres:16 + redis:7), эти переменные задаются в workflow.
+Требования: бинарники PostgreSQL 16 (`CP_PG_BIN`, по умолчанию `~/opt/pgsql/bin`)
+и `minio` в PATH (`brew install minio`, последний OSS-релиз 2025-10-15).
+Тесты сами применяют `bootstrap.sql`, приводят базу к head и чистят таблицы.
+В CI используются service-контейнеры (postgres/redis через ECR Public).
 
 ## License
 

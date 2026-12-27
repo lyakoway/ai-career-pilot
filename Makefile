@@ -3,7 +3,10 @@
 DB_ADMIN_URL ?= postgresql://postgres:postgres@localhost:5432/careerpilot
 CP_MIGRATIONS_DATABASE_URL ?= postgresql+asyncpg://cp_migrations:cp_migrations@localhost:5432/careerpilot
 
-.PHONY: help install lock lint fmt type test check up down ps logs bootstrap migrate migrate-down provision-owner openapi storage-bootstrap
+# Тестовое окружение (AGENTS.md: PG 5434; MinIO 9010/9011). Внешнее значение env приоритетнее.
+export CP_TEST_DATABASE_URL ?= postgresql://postgres@127.0.0.1:5434/careerpilot_test
+
+.PHONY: help install lock lint fmt type test check up down ps logs bootstrap migrate migrate-down provision-owner openapi storage-bootstrap testenv-init testenv-up testenv-down testenv-status
 
 help: ## Показать список целей
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -46,6 +49,18 @@ openapi: ## Сгенерировать backend/openapi.json (детермини�
 
 storage-bootstrap: ## Создать bucket + SSE-S3 (идемпотентно; требует запущенного MinIO)
 	cd backend && uv run python scripts/storage_bootstrap.py
+
+testenv-init: ## Один раз: создать кластер PG 5434 + БД careerpilot_test, поднять сервисы
+	bash backend/scripts/dev_services.sh init
+
+testenv-up: ## Поднять СВОИ тестовые PG 5434 + MinIO 9010/9011 (чужие процессы не трогает)
+	bash backend/scripts/dev_services.sh up
+
+testenv-down: ## Остановить СВОИ тестовые PG + MinIO
+	bash backend/scripts/dev_services.sh down
+
+testenv-status: ## Статус тестовых сервисов
+	bash backend/scripts/dev_services.sh status
 
 bootstrap: ## Накатить bootstrap.sql (роли cp_app/cp_migrations) на запущенный db
 	psql "$(DB_ADMIN_URL)" -f backend/docker/db/bootstrap.sql
