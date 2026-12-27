@@ -6,7 +6,7 @@ TTL <= 900 c (fail-fast в Settings), ключи users/{uid}/... генерир�
 presigned URL (он даёт доступ) и секреты.
 """
 
-from typing import Any
+from typing import Any, Protocol
 
 import structlog
 from aioboto3 import Session as Aioboto3Session  # type: ignore[import-untyped]
@@ -19,7 +19,7 @@ from app.core.storage_errors import (
     StorageUnavailableError,
 )
 
-__all__ = ["S3Storage", "build_storage"]
+__all__ = ["S3Storage", "Storage", "build_storage"]
 
 _LOGGER = structlog.get_logger("storage")
 
@@ -68,6 +68,14 @@ class S3Storage:
         except Exception as exc:
             raise _translate("put_object", key, exc) from exc
         _LOGGER.info("storage_put", key=key, size=len(data))
+
+    async def get_object(self, key: str) -> bytes:
+        try:
+            async with self._client() as client:
+                response = await client.get_object(Bucket=self._settings.storage_bucket, Key=key)
+                return bytes(await response["Body"].read())
+        except Exception as exc:
+            raise _translate("get_object", key, exc) from exc
 
     async def presign_get(self, key: str, ttl_seconds: int = 900) -> str:
         if ttl_seconds > 900:
@@ -165,6 +173,22 @@ class S3Storage:
                 raise
             raise StorageUnavailableError(f"storage: ensure_bucket failed for {bucket}") from exc
         _LOGGER.info("storage_bucket_ready", bucket=bucket, sse_enabled=sse_enabled)
+
+
+class Storage(Protocol):
+    """Контракт хранилища: S3Storage в проде, FakeStorage в тестах (S2.3b)."""
+
+    async def put_object(self, key: str, data: bytes, content_type: str) -> None: ...
+
+    async def get_object(self, key: str) -> bytes: ...
+
+    async def presign_get(self, key: str, ttl_seconds: int = 900) -> str: ...
+
+    async def delete_object(self, key: str) -> None: ...
+
+    async def delete_prefix(self, prefix: str) -> int: ...
+
+    async def ensure_bucket(self) -> None: ...
 
 
 def build_storage(settings: Settings) -> S3Storage:

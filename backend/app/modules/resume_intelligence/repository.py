@@ -5,21 +5,27 @@ Q-8 (delete_resume): confirmed-факты переживают удаление 
 """
 
 import uuid
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.resume_intelligence.models import ProfileFact, Resume
 
 __all__ = [
+    "claim_reparse",
     "create_fact",
     "create_resume",
     "delete_resume",
+    "facts_summary",
+    "get_by_checksum",
     "get_by_id",
     "get_fact_by_id",
     "list_facts",
     "list_resumes",
+    "list_resumes_page",
+    "set_status",
     "supersede_fact",
     "update_fact",
 ]
@@ -139,3 +145,91 @@ async def count_draft_facts(session: AsyncSession, resume_id: uuid.UUID) -> int:
         .where(ProfileFact.resume_id == resume_id, ProfileFact.status == "draft")
     )
     return int(result.scalar_one())
+
+
+# ---------- S2.3b: lifecycle API ----------
+
+
+async def get_by_checksum(
+    session: AsyncSession, *, user_id: uuid.UUID, checksum: str
+) -> Resume | None:
+    """Повторная загрузка того же файла → существующая запись (uq_resumes_user_checksum)."""
+    result = await session.execute(
+        select(Resume).where(Resume.user_id == user_id, Resume.checksum_sha256 == checksum)
+    )
+    return result.scalar_one_or_none()
+
+
+async def set_status(
+    session: AsyncSession,
+    resume: Resume,
+    status: str,
+    *,
+    parse_error: dict[str, Any] | None = None,
+    parsed_at: datetime | None = None,
+    language: str | None = None,
+) -> Resume:
+    """Переход статуса FSM (uploaded → parsing → parsed|failed) с сопутствующими полями."""
+    resume.status = status
+    resume.parse_error = parse_error
+    if parsed_at is not None:
+        resume.parsed_at = parsed_at
+    if language is not None:
+        resume.language = language
+    await session.flush()
+    await session.refresh(resume)
+    return resume
+
+
+async def list_resumes_page(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    limit: int,
+    before: tuple[datetime, uuid.UUID] | None,
+) -> list[Resume]:
+    """Keyset-пагинация (created_at DESC, id DESC): строки строго «раньше» курсора."""
+    statement = select(Resume).where(Resume.user_id == user_id)
+    if before is not None:
+        cursor_at, cursor_id = before
+        statement = statement.where(
+            or_(
+                Resume.created_at < cursor_at,
+                and_(Resume.created_at == cursor_at, Resume.id < cursor_id),
+            )
+        )
+    statement = statement.order_by(Resume.created_at.desc(), Resume.id.desc()).limit(limit)
+    result = await session.execute(statement)
+    return list(result.scalars().all())
+
+
+async def facts_summary(session: AsyncSession, resume_id: uuid.UUID) -> dict[tuple[str, str], int]:
+    """Число фактов резюме по (status, fact_type) — для factsSummary в API."""
+    result = await session.execute(
+        select(ProfileFact.status, ProfileFact.fact_type, func.count())
+        .where(ProfileFact.resume_id == resume_id)
+        .group_by(ProfileFact.status, ProfileFact.fact_type)
+    )
+    return {(str(status), str(fact_type)): int(count) for status, fact_type, count in result.all()}
+
+
+async def claim_reparse(
+    session: AsyncSession, *, user_id: uuid.UUID, resume_id: uuid.UUID
+) -> Resume | None:
+    """Атомарный claim reparse: parsed|failed → parsing; None — идёт другой parse (409)."""
+    result = await session.execute(
+        update(Resume)
+        .where(
+            Resume.id == resume_id,
+            Resume.user_id == user_id,
+            Resume.status.in_(["parsed", "failed"]),
+        )
+        .values(status="parsing", parse_error=None)
+    )
+    if int(getattr(result, "rowcount", 0) or 0) == 0:
+        return None
+    resume = await get_by_id(session, user_id=user_id, resume_id=resume_id)
+    if resume is None:
+        return None
+    await session.refresh(resume)
+    return resume

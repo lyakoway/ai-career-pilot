@@ -30,7 +30,10 @@ from app.core.middleware import (
 )
 from app.core.ratelimit import RedisRateLimiter
 from app.core.readiness import RedisGateway, check_readiness
+from app.core.storage import Storage, build_storage
+from app.llm.client import LLMClient, build_llm_client
 from app.modules.identity.api.router import router as identity_router
+from app.modules.resume_intelligence.api.router import router as resumes_router
 
 OPENAPI_URL = "/api/openapi.json"
 
@@ -109,6 +112,8 @@ def create_app(
     db_engine: Any | None = None,
     redis_client: RedisGateway | None = None,
     rate_limiter: Any | None = None,
+    storage: Storage | None = None,
+    llm_client: LLMClient | None = None,
 ) -> FastAPI:
     """Собрать приложение; зависимости инжектируемы для тестов."""
     app_settings = settings or get_settings()
@@ -139,6 +144,11 @@ def create_app(
         app_instance.state.rate_limiter = (
             rate_limiter if rate_limiter is not None else RedisRateLimiter(client, app_settings)  # type: ignore[arg-type]
         )
+        # S2.3b: хранилище и LLM-клиент инжектируемы (тесты — FakeStorage, Mock-кассеты)
+        app_instance.state.storage = storage if storage is not None else build_storage(app_settings)
+        app_instance.state.llm_client = (
+            llm_client if llm_client is not None else build_llm_client(app_settings)
+        )
         try:
             yield
         finally:
@@ -163,6 +173,7 @@ def create_app(
 
     _register_exception_handlers(app)
     app.include_router(identity_router)
+    app.include_router(resumes_router)
 
     @app.get("/health", tags=["system"])
     def health() -> dict[str, str]:

@@ -20,11 +20,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.db import create_db_engine
+from app.core.ratelimit import NoOpRateLimiter
 
 _TEST_ENV = {
     "CP_APP_ENV": "local",
@@ -38,7 +40,12 @@ for _key, _value in _TEST_ENV.items():
     os.environ.setdefault(_key, _value)
 
 from app.main import create_app  # noqa: E402
-from tests.fakes import FakeEngine, FakeRedis  # noqa: E402
+from tests.fakes import (  # noqa: E402
+    FakeEngine,
+    FakeRedis,
+    FakeStorage,
+)
+from tests.helpers.auth import test_settings  # noqa: E402
 
 BOOTSTRAP_SQL = (
     Path(__file__).resolve().parent.parent / "docker" / "db" / "bootstrap.sql"
@@ -49,6 +56,30 @@ BOOTSTRAP_SQL = (
 def client() -> TestClient:
     """Клиент против свежесобранного приложения со здоровыми фейками зависимостей."""
     return TestClient(create_app(db_engine=FakeEngine(), redis_client=FakeRedis()))
+
+
+# ---------- Приложение на реальной PG + FakeStorage (интеграционные тесты API S2.3b+) ----------
+
+
+@pytest.fixture
+def app_client_factory(pg: dict[str, str]) -> Iterator[Any]:
+    """Фабрика (TestClient, FakeStorage) на реальной PG (роль cp_app); overrides — настройки."""
+
+    def make(**overrides: Any) -> tuple[TestClient, FakeStorage]:
+        engine = create_db_engine(pg["app"])
+        storage = FakeStorage()
+        app: FastAPI = create_app(
+            settings=test_settings(pg, **overrides),
+            db_engine=engine,
+            redis_client=FakeRedis(),
+            rate_limiter=NoOpRateLimiter(),
+            storage=storage,
+        )
+        client = TestClient(app)
+        client.state_engine = engine  # type: ignore[attr-defined]
+        return client, storage
+
+    yield make
 
 
 # ---------- PostgreSQL (интеграционные тесты S1.2+) ----------
