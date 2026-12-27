@@ -1,0 +1,2942 @@
+diff --git a/backend/app/core/i18n.py b/backend/app/core/i18n.py
+index 72fe66c..535aca2 100644
+--- a/backend/app/core/i18n.py
++++ b/backend/app/core/i18n.py
+@@ -48,6 +48,22 @@ MESSAGES: Mapping[str, Mapping[Lang, str]] = {
+         "ru": "Внешний сервис временно недоступен",
+         "en": "External service is temporarily unavailable",
+     },
++    "upload_too_large": {
++        "ru": "Файл превышает лимит 15 МБ",
++        "en": "File exceeds the 15 MB limit",
++    },
++    "upload_type_mismatch": {
++        "ru": "Тип файла не соответствует содержимому или не поддерживается (PDF/DOCX)",
++        "en": "File type does not match its content or is unsupported (PDF/DOCX)",
++    },
++    "upload_decompression_limit": {
++        "ru": "Архив превышает лимиты распаковки",
++        "en": "Archive exceeds decompression limits",
++    },
++    "upload_zip_unsafe": {
++        "ru": "Архив содержит недопустимые имена записей",
++        "en": "Archive contains unsafe entry names",
++    },
+     "internal_error": {
+         "ru": "Внутренняя ошибка сервера",
+         "en": "Internal server error",
+diff --git a/backend/app/core/storage.py b/backend/app/core/storage.py
+index 93d9544..bfb3e76 100644
+--- a/backend/app/core/storage.py
++++ b/backend/app/core/storage.py
+@@ -6,7 +6,7 @@ TTL <= 900 c (fail-fast в Settings), ключи users/{uid}/... генерир
+ presigned URL (он даёт доступ) и секреты.
+ """
+ 
+-from typing import Any
++from typing import Any, Protocol
+ 
+ import structlog
+ from aioboto3 import Session as Aioboto3Session  # type: ignore[import-untyped]
+@@ -19,7 +19,7 @@ from app.core.storage_errors import (
+     StorageUnavailableError,
+ )
+ 
+-__all__ = ["S3Storage", "build_storage"]
++__all__ = ["S3Storage", "Storage", "build_storage"]
+ 
+ _LOGGER = structlog.get_logger("storage")
+ 
+@@ -69,6 +69,14 @@ class S3Storage:
+             raise _translate("put_object", key, exc) from exc
+         _LOGGER.info("storage_put", key=key, size=len(data))
+ 
++    async def get_object(self, key: str) -> bytes:
++        try:
++            async with self._client() as client:
++                response = await client.get_object(Bucket=self._settings.storage_bucket, Key=key)
++                return bytes(await response["Body"].read())
++        except Exception as exc:
++            raise _translate("get_object", key, exc) from exc
++
+     async def presign_get(self, key: str, ttl_seconds: int = 900) -> str:
+         if ttl_seconds > 900:
+             msg = "presign TTL must be <= 900 seconds (SECURITY §4)"
+@@ -167,6 +175,22 @@ class S3Storage:
+         _LOGGER.info("storage_bucket_ready", bucket=bucket, sse_enabled=sse_enabled)
+ 
+ 
++class Storage(Protocol):
++    """Контракт хранилища: S3Storage в проде, FakeStorage в тестах (S2.3b)."""
++
++    async def put_object(self, key: str, data: bytes, content_type: str) -> None: ...
++
++    async def get_object(self, key: str) -> bytes: ...
++
++    async def presign_get(self, key: str, ttl_seconds: int = 900) -> str: ...
++
++    async def delete_object(self, key: str) -> None: ...
++
++    async def delete_prefix(self, prefix: str) -> int: ...
++
++    async def ensure_bucket(self) -> None: ...
++
++
+ def build_storage(settings: Settings) -> S3Storage:
+     """Фабрика storage-инстанса (lifespan приложения, S2.3+)."""
+     return S3Storage(settings)
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 2da33b5..b30d21f 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -30,7 +30,10 @@ from app.core.middleware import (
+ )
+ from app.core.ratelimit import RedisRateLimiter
+ from app.core.readiness import RedisGateway, check_readiness
++from app.core.storage import Storage, build_storage
++from app.llm.client import LLMClient, build_llm_client
+ from app.modules.identity.api.router import router as identity_router
++from app.modules.resume_intelligence.api.router import router as resumes_router
+ 
+ OPENAPI_URL = "/api/openapi.json"
+ 
+@@ -109,6 +112,8 @@ def create_app(
+     db_engine: Any | None = None,
+     redis_client: RedisGateway | None = None,
+     rate_limiter: Any | None = None,
++    storage: Storage | None = None,
++    llm_client: LLMClient | None = None,
+ ) -> FastAPI:
+     """Собрать приложение; зависимости инжектируемы для тестов."""
+     app_settings = settings or get_settings()
+@@ -139,6 +144,11 @@ def create_app(
+         app_instance.state.rate_limiter = (
+             rate_limiter if rate_limiter is not None else RedisRateLimiter(client, app_settings)  # type: ignore[arg-type]
+         )
++        # S2.3b: хранилище и LLM-клиент инжектируемы (тесты — FakeStorage, Mock-кассеты)
++        app_instance.state.storage = storage if storage is not None else build_storage(app_settings)
++        app_instance.state.llm_client = (
++            llm_client if llm_client is not None else build_llm_client(app_settings)
++        )
+         try:
+             yield
+         finally:
+@@ -163,6 +173,7 @@ def create_app(
+ 
+     _register_exception_handlers(app)
+     app.include_router(identity_router)
++    app.include_router(resumes_router)
+ 
+     @app.get("/health", tags=["system"])
+     def health() -> dict[str, str]:
+diff --git a/backend/app/modules/career_profile/service.py b/backend/app/modules/career_profile/service.py
+new file mode 100644
+index 0000000..d07d6ff
+--- /dev/null
++++ b/backend/app/modules/career_profile/service.py
+@@ -0,0 +1,23 @@
++"""Публичный сервисный API career_profile (вызывается другими модулями, ARCHITECTURE §4.2).
++
++Возвращает только идентификаторы (ORM-модели модуль не покидают). Вызывается в
++транзакции вызывающего — общий commit.
++"""
++
++import uuid
++
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.modules.career_profile import repository
++
++__all__ = ["ensure_default_profile_id"]
++
++
++async def ensure_default_profile_id(session: AsyncSession, *, user_id: uuid.UUID) -> uuid.UUID:
++    """Профиль, в который попадают факты загруженного резюме (STAGE_2_PLAN Q-1).
++
++    Первый профиль пользователя; если профилей нет — создаётся «Default»
++    (is_active=false до явной activate).
++    """
++    profile = await repository.ensure_default(session, user_id)
++    return profile.id
+diff --git a/backend/app/modules/identity/api/audit.py b/backend/app/modules/identity/api/audit.py
+new file mode 100644
+index 0000000..a0cd94e
+--- /dev/null
++++ b/backend/app/modules/identity/api/audit.py
+@@ -0,0 +1,9 @@
++"""Публичный API аудита для других модулей (ARCHITECTURE §4.2: без импорта internals).
++
++Кросс-модульная запись audit_events — только через этот фасад
++(проверяет tests/unit/test_architecture.py, карточка X1).
++"""
++
++from app.modules.identity.repository import append_audit
++
++__all__ = ["append_audit"]
+diff --git a/backend/app/modules/resume_intelligence/api/__init__.py b/backend/app/modules/resume_intelligence/api/__init__.py
+new file mode 100644
+index 0000000..618ea22
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/api/__init__.py
+@@ -0,0 +1 @@
++"""API модуля resume_intelligence: /resumes (S2.3b)."""
+diff --git a/backend/app/modules/resume_intelligence/api/deps.py b/backend/app/modules/resume_intelligence/api/deps.py
+new file mode 100644
+index 0000000..ff5f05a
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/api/deps.py
+@@ -0,0 +1,37 @@
++"""Зависимости resume_intelligence: storage + ре-экспорт auth-зависимостей identity."""
++
++from typing import Annotated
++
++from fastapi import Depends, Request
++
++from app.core.errors import ValidationError
++from app.core.storage import Storage
++from app.modules.identity.api.deps import AppSettings, CurrentUser, DbSession
++from app.modules.resume_intelligence.files import MAX_UPLOAD_BYTES, MULTIPART_OVERHEAD_BYTES
++
++__all__ = [
++    "AppSettings",
++    "CurrentUser",
++    "DbSession",
++    "StorageDep",
++    "assert_upload_content_length",
++]
++
++
++def get_storage(request: Request) -> Storage:
++    storage: Storage = request.app.state.storage
++    return storage
++
++
++StorageDep = Annotated[Storage, Depends(get_storage)]
++
++
++def assert_upload_content_length(request: Request) -> None:
++    """Отказ ДО чтения тела: Content-Length больше лимита + запас на multipart → 422."""
++    length = request.headers.get("content-length")
++    if (
++        length is not None
++        and length.isdigit()
++        and int(length) > MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES
++    ):
++        raise ValidationError(code="upload_too_large")
+diff --git a/backend/app/modules/resume_intelligence/api/router.py b/backend/app/modules/resume_intelligence/api/router.py
+new file mode 100644
+index 0000000..919f857
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/api/router.py
+@@ -0,0 +1,196 @@
++"""Роутер resume_intelligence: /api/v1/resumes (STAGE_2_PLAN §6 «S2.3», API_SPEC §2.4).
++
++Background-задачи планируются ТОЛЬКО после явного commit'а в service
++(teardown get_session в FastAPI 0.162 выполняется позже background-задач — F-5).
++"""
++
++import uuid
++from typing import Annotated
++
++from fastapi import (
++    APIRouter,
++    BackgroundTasks,
++    Depends,
++    File,
++    Path,
++    Query,
++    Request,
++    Response,
++    UploadFile,
++    status,
++)
++from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
++
++from app.core.config import Settings
++from app.core.storage import Storage
++from app.modules.resume_intelligence import pipeline, service
++from app.modules.resume_intelligence.api.deps import (
++    AppSettings,
++    CurrentUser,
++    DbSession,
++    StorageDep,
++    assert_upload_content_length,
++)
++from app.modules.resume_intelligence.api.schemas import (
++    FactsSummary,
++    ResumeDetail,
++    ResumeFileResponse,
++    ResumeListResponse,
++    ResumeResponse,
++)
++from app.modules.resume_intelligence.files import read_upload_with_cap
++
++router = APIRouter(prefix="/api/v1", tags=["resumes"])
++
++ResumeId = Annotated[uuid.UUID, Path()]
++PageLimit = Annotated[int, Query(ge=1, le=100)]
++
++
++def _request_id(request: Request) -> str | None:
++    return getattr(request.state, "request_id", None)
++
++
++def _pipeline_deps(request: Request, storage: Storage) -> pipeline.PipelineDeps:
++    session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
++    settings: Settings = request.app.state.settings
++    return pipeline.PipelineDeps(
++        session_factory=session_factory, storage=storage, settings=settings
++    )
++
++
++def _schedule_parse(
++    background_tasks: BackgroundTasks,
++    request: Request,
++    storage: Storage,
++    resume_id: uuid.UUID,
++    user_id: uuid.UUID,
++) -> None:
++    background_tasks.add_task(
++        pipeline.run_resume_pipeline,
++        _pipeline_deps(request, storage),
++        resume_id=resume_id,
++        user_id=user_id,
++    )
++
++
++@router.post("/resumes", response_model=ResumeResponse, status_code=status.HTTP_202_ACCEPTED)
++async def upload_resume(
++    _content_length: Annotated[None, Depends(assert_upload_content_length)],
++    request: Request,
++    response: Response,
++    background_tasks: BackgroundTasks,
++    session: DbSession,
++    user: CurrentUser,
++    storage: StorageDep,
++    resume_file: Annotated[UploadFile, File(alias="resume")],
++) -> ResumeResponse:
++    """Загрузка PDF/DOCX (≤ 15 МБ): 202 — запущен parse; 200 — файл уже загружен (checksum)."""
++    data = await read_upload_with_cap(resume_file)
++    try:
++        stored, created = await service.upload_resume(
++            session,
++            storage,
++            user_id=user.id,
++            data=data,
++            declared_mime=resume_file.content_type,
++            filename=resume_file.filename,
++            request_id=_request_id(request),
++        )
++    finally:
++        await resume_file.close()
++    if created:
++        # commit уже выполнен в service — задача видит строку резюме
++        _schedule_parse(background_tasks, request, storage, stored.id, user.id)
++    else:
++        response.status_code = status.HTTP_200_OK
++    return ResumeResponse.from_resume(stored)
++
++
++@router.get("/resumes", response_model=ResumeListResponse)
++async def list_resumes(
++    session: DbSession, user: CurrentUser, limit: PageLimit = 50, cursor: str | None = None
++) -> ResumeListResponse:
++    """Список резюме владельца: keyset-пагинация (limit ≤ 100), новые первыми."""
++    rows, next_cursor = await service.list_resumes(
++        session, user_id=user.id, limit=limit, cursor=cursor
++    )
++    return ResumeListResponse.model_validate(
++        {
++            "items": [ResumeResponse.from_resume(row).model_dump(by_alias=True) for row in rows],
++            "nextCursor": next_cursor,
++        }
++    )
++
++
++@router.get("/resumes/{resume_id}", response_model=ResumeDetail)
++async def get_resume(resume_id: ResumeId, session: DbSession, user: CurrentUser) -> ResumeDetail:
++    """Статус/метаданные + factsSummary. Чужой id → 404."""
++    resume = await service.get_resume(session, user_id=user.id, resume_id=resume_id)
++    summary = await service.build_facts_summary(session, resume_id=resume.id)
++    return ResumeDetail.model_validate(
++        {
++            **ResumeResponse.from_resume(resume).model_dump(by_alias=True),
++            "factsSummary": FactsSummary.model_validate(summary).model_dump(by_alias=True),
++        }
++    )
++
++
++@router.get("/resumes/{resume_id}/file", response_model=ResumeFileResponse)
++async def get_resume_file(
++    resume_id: ResumeId,
++    session: DbSession,
++    user: CurrentUser,
++    storage: StorageDep,
++    settings: AppSettings,
++) -> ResumeFileResponse:
++    """Presigned URL (TTL ≤ 900) — только владельцу, после проверки владения."""
++    url, ttl, resume = await service.get_resume_file(
++        session, storage, settings, user_id=user.id, resume_id=resume_id
++    )
++    return ResumeFileResponse.model_validate(
++        {
++            "downloadUrl": url,
++            "expiresIn": ttl,
++            "filename": resume.filename or "resume",
++            "contentType": resume.mime_type or "application/octet-stream",
++        }
++    )
++
++
++@router.delete("/resumes/{resume_id}", status_code=status.HTTP_204_NO_CONTENT)
++async def delete_resume(
++    resume_id: ResumeId,
++    request: Request,
++    background_tasks: BackgroundTasks,
++    session: DbSession,
++    user: CurrentUser,
++    storage: StorageDep,
++) -> Response:
++    """Удаление: confirmed-факты переживают, draft — каскад; S3-объект — после commit."""
++    file_key = await service.delete_resume(
++        session, user_id=user.id, resume_id=resume_id, request_id=_request_id(request)
++    )
++    # commit уже выполнен в service — объект удаляем после фиксации удаления в БД
++    background_tasks.add_task(service.delete_object_best_effort, storage, file_key)
++    return Response(status_code=status.HTTP_204_NO_CONTENT)
++
++
++@router.post(
++    "/resumes/{resume_id}/reparse",
++    response_model=ResumeResponse,
++    status_code=status.HTTP_202_ACCEPTED,
++)
++async def reparse_resume(
++    resume_id: ResumeId,
++    request: Request,
++    background_tasks: BackgroundTasks,
++    session: DbSession,
++    user: CurrentUser,
++    storage: StorageDep,
++) -> ResumeResponse:
++    """Повторный parse: 202; 409 если parse уже идёт (uploaded/parsing)."""
++    resume = await service.request_reparse(
++        session, user_id=user.id, resume_id=resume_id, request_id=_request_id(request)
++    )
++    _schedule_parse(background_tasks, request, storage, resume.id, user.id)
++    return ResumeResponse.from_resume(resume)
+diff --git a/backend/app/modules/resume_intelligence/api/schemas.py b/backend/app/modules/resume_intelligence/api/schemas.py
+new file mode 100644
+index 0000000..73c7179
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/api/schemas.py
+@@ -0,0 +1,86 @@
++"""Pydantic-DTO resume_intelligence: camelCase-alias в JSON, snake_case внутри (API_SPEC §1)."""
++
++from datetime import datetime
++from typing import TYPE_CHECKING, Literal
++
++from pydantic import BaseModel, ConfigDict, Field
++
++if TYPE_CHECKING:
++    from app.modules.resume_intelligence.models import Resume
++
++ResumeStatus = Literal["uploaded", "parsing", "parsed", "failed"]
++
++
++def _base_config() -> ConfigDict:
++    return ConfigDict(populate_by_name=True)
++
++
++class ParseErrorSchema(BaseModel):
++    model_config = _base_config()
++
++    code: str = Field(alias="code")
++    message: str = Field(alias="message")
++    retried: bool = Field(alias="retried")
++
++
++class ResumeResponse(BaseModel):
++    model_config = _base_config()
++
++    id: str = Field(alias="id")
++    status: ResumeStatus = Field(alias="status")
++    filename: str = Field(alias="filename")
++    content_type: str = Field(alias="contentType")
++    size_bytes: int = Field(alias="sizeBytes")
++    language: str | None = Field(alias="language")
++    parse_error: ParseErrorSchema | None = Field(alias="parseError")
++    created_at: datetime = Field(alias="createdAt")
++    updated_at: datetime = Field(alias="updatedAt")
++
++    @classmethod
++    def from_resume(cls, resume: "Resume") -> "ResumeResponse":
++        error = resume.parse_error or None
++        return cls.model_validate(
++            {
++                "id": str(resume.id),
++                "status": resume.status,
++                "filename": resume.filename or "resume",
++                "content_type": resume.mime_type or "application/octet-stream",
++                "size_bytes": resume.size_bytes or 0,
++                "language": resume.language,
++                "parse_error": error,
++                "created_at": resume.created_at,
++                "updated_at": resume.updated_at,
++            }
++        )
++
++
++class FactsSummary(BaseModel):
++    model_config = _base_config()
++
++    total: int = Field(alias="total")
++    draft: int = Field(alias="draft")
++    confirmed: int = Field(alias="confirmed")
++    rejected: int = Field(alias="rejected")
++    by_type: dict[str, int] = Field(alias="byType")
++
++
++class ResumeDetail(ResumeResponse):
++    model_config = _base_config()
++
++    facts_summary: FactsSummary = Field(alias="factsSummary")
++
++
++class ResumeListResponse(BaseModel):
++    model_config = _base_config()
++
++    items: list[ResumeResponse] = Field(alias="items")
++    next_cursor: str | None = Field(alias="nextCursor")
++
++
++class ResumeFileResponse(BaseModel):
++    model_config = _base_config()
++
++    download_url: str = Field(alias="downloadUrl")
++    expires_in: int = Field(alias="expiresIn")
++    filename: str = Field(alias="filename")
++    content_type: str = Field(alias="contentType")
+diff --git a/backend/app/modules/resume_intelligence/files.py b/backend/app/modules/resume_intelligence/files.py
+new file mode 100644
+index 0000000..19b667d
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/files.py
+@@ -0,0 +1,118 @@
++"""Валидация загрузки: magic bytes, имя файла, лимиты zip-заголовков (SECURITY §6.1).
++
++Выполняется синхронно в API-процессе → 422 до записи в S3. Распаковки нет: читается
++только central directory архива (stdlib zipfile); сам разбор файла — в изолированном
++subprocess (parser/, S2.3a).
++"""
++
++import hashlib
++import re
++import zipfile
++from dataclasses import dataclass
++from io import BytesIO
++
++from fastapi import UploadFile
++
++from app.core.errors import ValidationError
++from app.modules.resume_intelligence.parser.contracts import (
++    DOCX_MIME,
++    GENERIC_MIMES,
++    MAX_COMPRESSION_RATIO,
++    MAX_DOCX_DECLARED_BYTES,
++    MAX_DOCX_ENTRIES,
++    PDF_MIME,
++    RATIO_MIN_FILE_BYTES,
++    FileType,
++    detect_file_type,
++    is_unsafe_zip_name,
++)
++
++__all__ = [
++    "MAX_UPLOAD_BYTES",
++    "MULTIPART_OVERHEAD_BYTES",
++    "ValidatedUpload",
++    "read_upload_with_cap",
++    "sanitize_filename",
++    "validate_upload",
++]
++
++MAX_UPLOAD_BYTES = 15 * 1024 * 1024
++# Запас на multipart-обёртку при предварительной проверке Content-Length
++MULTIPART_OVERHEAD_BYTES = 1024 * 1024
++_CHUNK_BYTES = 1024 * 1024
++_UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
++_ANY_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,10}$")
++_EXTENSION: dict[str, str] = {"pdf": ".pdf", "docx": ".docx"}
++
++
++@dataclass(frozen=True)
++class ValidatedUpload:
++    file_type: FileType
++    mime_type: str
++    filename: str  # санитизированное имя — часть S3-ключа (ключ генерирует сервер)
++    checksum: str  # sha256 hex
++
++
++def sanitize_filename(raw: str | None, file_type: FileType) -> str:
++    """SECURITY §6: только [A-Za-z0-9._-], basename, ≤ 100 символов, расширение по типу."""
++    extension = _EXTENSION[file_type]
++    base = (raw or "").replace("\\", "/").rsplit("/", 1)[-1]
++    base = _UNSAFE_CHARS.sub("_", base)
++    stem = _ANY_EXTENSION.sub("", base).strip("._")  # исходное расширение отбрасывается
++    stem = re.sub(r"_{2,}", "_", stem).strip("._")[: 100 - len(extension)].strip("._")
++    return (stem or "resume") + extension
++
++
++def _check_docx_headers(data: bytes) -> None:
++    """Лимиты архива по central directory — без распаковки (zip-bomb → 422)."""
++    try:
++        with zipfile.ZipFile(BytesIO(data)) as archive:
++            infos = archive.infolist()
++    except (zipfile.BadZipFile, ValueError, NotImplementedError) as exc:
++        raise ValidationError(code="upload_type_mismatch") from exc
++    if any(is_unsafe_zip_name(info.filename) for info in infos):
++        raise ValidationError(code="upload_zip_unsafe")
++    if len(infos) > MAX_DOCX_ENTRIES:
++        raise ValidationError(code="upload_decompression_limit")
++    if sum(info.file_size for info in infos) > MAX_DOCX_DECLARED_BYTES:
++        raise ValidationError(code="upload_decompression_limit")
++    for info in infos:
++        if (
++            info.file_size > RATIO_MIN_FILE_BYTES
++            and info.compress_size > 0
++            and info.file_size / info.compress_size > MAX_COMPRESSION_RATIO
++        ):
++            raise ValidationError(code="upload_decompression_limit")
++
++
++def validate_upload(
++    data: bytes, *, declared_mime: str | None, filename: str | None
++) -> ValidatedUpload:
++    """Magic bytes против заявленного MIME; докс-архив — лимиты заголовков; sha256."""
++    file_type = detect_file_type(data)
++    if file_type is None:
++        raise ValidationError(code="upload_type_mismatch")
++    mime_type = PDF_MIME if file_type == "pdf" else DOCX_MIME
++    declared = (declared_mime or "").strip().lower()
++    if declared not in GENERIC_MIMES and declared != mime_type:
++        raise ValidationError(code="upload_type_mismatch")
++    if file_type == "docx":
++        _check_docx_headers(data)
++    return ValidatedUpload(
++        file_type=file_type,
++        mime_type=mime_type,
++        filename=sanitize_filename(filename, file_type),
++        checksum=hashlib.sha256(data).hexdigest(),
++    )
++
++
++async def read_upload_with_cap(upload: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
++    """Читать UploadFile порциями; превышение лимита → 422 upload_too_large."""
++    chunks: list[bytes] = []
++    total = 0
++    while chunk := await upload.read(_CHUNK_BYTES):
++        total += len(chunk)
++        if total > max_bytes:
++            raise ValidationError(code="upload_too_large")
++        chunks.append(chunk)
++    return b"".join(chunks)
+diff --git a/backend/app/modules/resume_intelligence/parser/__init__.py b/backend/app/modules/resume_intelligence/parser/__init__.py
+new file mode 100644
+index 0000000..b33e8ae
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/parser/__init__.py
+@@ -0,0 +1 @@
++"""Парсер резюме: изолированный subprocess (SECURITY §6.1). См. worker.py и runner.py."""
+diff --git a/backend/app/modules/resume_intelligence/parser/contracts.py b/backend/app/modules/resume_intelligence/parser/contracts.py
+new file mode 100644
+index 0000000..9fbc498
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/parser/contracts.py
+@@ -0,0 +1,46 @@
++"""Общие константы и определение типа файла (без тяжёлых импортов).
++
++Импортируется И api-процессом (files.py — синхронная валидация → 422), И worker'ом
++в subprocess (повторная проверка, defense in depth). Только stdlib.
++"""
++
++import re
++from typing import Literal
++
++FileType = Literal["pdf", "docx"]
++
++PDF_MIME = "application/pdf"
++DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
++ALLOWED_MIMES = frozenset({PDF_MIME, DOCX_MIME})
++# MIME, по которому тип определить нельзя → смотрим только magic bytes
++GENERIC_MIMES = frozenset({"", "application/octet-stream", "binary/octet-stream"})
++
++MAX_UPLOAD_BYTES = 15 * 1024 * 1024
++# SECURITY §6.1: zip-bomb (DOCX = zip)
++MAX_DOCX_ENTRIES = 10_000
++MAX_DOCX_DECLARED_BYTES = 100 * 1024 * 1024
++MAX_DOCX_ENTRY_BYTES = 32 * 1024 * 1024
++MAX_COMPRESSION_RATIO = 100
++RATIO_MIN_FILE_BYTES = 1024 * 1024
++# Парсер
++MAX_PDF_PAGES = 100
++MIN_TEXT_CHARS = 30
++
++_PDF_MAGIC = b"%PDF-"
++_ZIP_MAGIC = b"PK\x03\x04"
++_UNSAFE_DRIVE = re.compile(r"^[A-Za-z]:")
++
++
++def detect_file_type(data: bytes) -> FileType | None:
++    """Тип по magic bytes (SECURITY §6.1): PDF — `%PDF-`, DOCX — zip-подпись `PK`."""
++    if _PDF_MAGIC in data[:1024]:
++        return "pdf"
++    if data.startswith(_ZIP_MAGIC):
++        return "docx"
++    return None
++
++
++def is_unsafe_zip_name(name: str) -> bool:
++    """ZIP traversal: абсолютные пути, `..`, drive-буквы (SECURITY §6.1)."""
++    parts = name.replace("\\", "/").split("/")
++    return name.startswith(("/", "\\")) or ".." in parts or bool(_UNSAFE_DRIVE.match(name))
+diff --git a/backend/app/modules/resume_intelligence/parser/errors.py b/backend/app/modules/resume_intelligence/parser/errors.py
+new file mode 100644
+index 0000000..eddf3b8
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/parser/errors.py
+@@ -0,0 +1,34 @@
++"""Ошибки парсинга со стабильными кодами (STAGE_2_PLAN §5).
++
++Коды попадают в `resumes.parse_error.code` и в логи; наружу — без деталей библиотек.
++"""
++
++from typing import Any
++
++_MESSAGES: dict[str, str] = {
++    "parse_unsupported_type": "Unsupported file type",
++    "parse_encrypted": "PDF is password-protected",
++    "parse_corrupted": "File could not be parsed",
++    "parse_notext": "No text layer found (scanned PDF or images are not supported)",
++    "parse_too_many_pages": "Document has too many pages",
++    "decompression_limit": "Archive limits exceeded",
++    "parse_zip_unsafe": "Archive contains unsafe entry names",
++    "parse_xml_forbidden": "XML with DTD/entities is not allowed",
++    "parser_timeout": "Parser exceeded the time limit",
++    "parser_crashed": "Parser process terminated abnormally",
++    "parser_output_invalid": "Parser returned an unreadable report",
++    "parser_env_leak": "Parser isolation check failed",
++}
++
++
++class ParseFailure(Exception):
++    """Ошибка парсинга с кодом из _MESSAGES; message — обезличенный текст."""
++
++    def __init__(self, code: str, detail: str = "") -> None:
++        super().__init__(code)
++        self.code = code
++        self.message = _MESSAGES.get(code, "Parsing failed")
++        self.detail = detail  # только для логов, наружу не отдаётся
++
++    def to_dict(self) -> dict[str, Any]:
++        return {"code": self.code, "message": self.message}
+diff --git a/backend/app/modules/resume_intelligence/parser/runner.py b/backend/app/modules/resume_intelligence/parser/runner.py
+new file mode 100644
+index 0000000..7ff9f72
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/parser/runner.py
+@@ -0,0 +1,187 @@
++"""Subprocess-изоляция парсера (SECURITY §6.1, STAGE_2_PLAN §4.2).
++
++Контракты:
++- окружение — allowlist (PATH, locale, TMPDIR): секреты родителя НЕ наследуются,
++  а worker перечисляет увиденные ключи в отчёте (runner сверяет — parser_env_leak);
++- rlimits через preexec_fn: CPU 10 c, FSIZE 64 MiB, core=0; RLIMIT_AS 512 MiB — только
++  Linux (на macOS не enforced: там предел даёт wall-time);
++- wall-time таймаут 60 c → kill группы процессов (start_new_session);
++- файлы только в выделенном temp-каталоге задачи (0700), очистка в finally;
++- stdout/stderr — в файлы того же каталога (parent не читает неограниченные пайпы).
++"""
++
++import asyncio
++import contextlib
++import json
++import os
++import resource
++import shutil
++import signal
++import sys
++import tempfile
++from collections.abc import Callable, Sequence
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++from app.modules.resume_intelligence.parser.contracts import detect_file_type
++from app.modules.resume_intelligence.parser.errors import ParseFailure
++
++WORKER_MODULE = "app.modules.resume_intelligence.parser.worker"
++_BACKEND_ROOT = Path(__file__).resolve().parents[4]
++ENV_ALLOWLIST_KEYS = frozenset(
++    {"PATH", "LC_ALL", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "PYTHONHASHSEED"}
++)
++# Ключи, которые добавляет ОС или лаунчер интерпретатора ПОСЛЕ exec (не наследуются
++# от родителя — мы передаём явный env): __CF_USER_TEXT_ENCODING — macOS/CoreFoundation,
++# __PYVENV_LAUNCHER__ — venv-лаунчер macOS. Секретами не являются.
++ENV_OS_MANAGED_PREFIXES = ("__CF_", "__PYVENV_")
++CPU_LIMIT_SECONDS = (10, 12)
++MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
++FILE_LIMIT_BYTES = 64 * 1024 * 1024
++MAX_OUTPUT_BYTES = 16 * 1024 * 1024
++MAX_STDERR_BYTES = 8192
++DEFAULT_TIMEOUT_SECONDS = 60.0
++
++
++@dataclass(frozen=True)
++class Section:
++    name: str
++    text: str
++
++
++@dataclass(frozen=True)
++class ParseResult:
++    text: str
++    sections: tuple[Section, ...]
++    language: str
++    pages: int
++    warnings: tuple[str, ...]
++
++
++def _apply_rlimits() -> None:
++    """Только syscalls — безопасно в многопоточном родителе (без аллокаций и блокировок)."""
++    resource.setrlimit(resource.RLIMIT_CPU, CPU_LIMIT_SECONDS)
++    resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_LIMIT_BYTES, FILE_LIMIT_BYTES))
++    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
++    if sys.platform != "darwin":  # macOS не обеспечивает RLIMIT_AS
++        resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT_BYTES, MEMORY_LIMIT_BYTES))
++
++
++def _build_env(tmp_root: Path) -> dict[str, str]:
++    return {
++        "PATH": os.environ.get("PATH", os.defpath),
++        "LC_ALL": "C.UTF-8",
++        "LANG": "C.UTF-8",
++        "TMPDIR": str(tmp_root),
++        "PYTHONDONTWRITEBYTECODE": "1",
++        "PYTHONHASHSEED": "0",
++    }
++
++
++def _default_command(in_path: Path, out_path: Path) -> list[str]:
++    # -I: изолированный режим (без PYTHON*-переменных, user-site, cwd в sys.path);
++    # корень backend добавляется явно — worker'у нужен только пакет app.
++    bootstrap = (
++        f"import sys; sys.path.insert(0, {str(_BACKEND_ROOT)!r}); "
++        f"from {WORKER_MODULE} import main; sys.exit(main(sys.argv[1:]))"
++    )
++    return [sys.executable, "-I", "-c", bootstrap, str(in_path), str(out_path)]
++
++
++async def run_worker(
++    data: bytes,
++    *,
++    command: Sequence[str] | None = None,
++    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
++    preexec_fn: Callable[[], None] | None = _apply_rlimits,
++) -> dict[str, Any]:
++    """Выполнить worker над байтами и вернуть сырой отчёт JSON.
++
++    `command`/`preexec_fn` — точки инъекции для тестов изоляции (таймаут, rlimits);
++    в продакшене не передаются.
++    """
++    tmp_root = Path(tempfile.mkdtemp(prefix="cp-parse-"))
++    in_path = tmp_root / "input.bin"
++    out_path = tmp_root / "report.json"
++    try:
++        in_path.write_bytes(data)
++        out_path.write_bytes(b"")
++        with (tmp_root / "stderr.log").open("wb") as stderr_file:
++            process = await asyncio.create_subprocess_exec(
++                *(command or _default_command(in_path, out_path)),
++                stdin=asyncio.subprocess.DEVNULL,
++                stdout=asyncio.subprocess.DEVNULL,
++                stderr=stderr_file,
++                env=_build_env(tmp_root),
++                cwd=tmp_root,
++                start_new_session=True,
++                preexec_fn=preexec_fn,
++            )
++            try:
++                returncode = await asyncio.wait_for(process.wait(), timeout=timeout_seconds)
++            except TimeoutError:
++                _kill_group(process.pid)
++                await process.wait()
++                raise ParseFailure("parser_timeout", f"{timeout_seconds}s") from None
++        detail = f"exit={returncode}"
++        if returncode != 0:
++            stderr_tail = (tmp_root / "stderr.log").read_bytes()[:MAX_STDERR_BYTES]
++            raise ParseFailure("parser_crashed", f"{detail}; stderr={stderr_tail!r}")
++        if out_path.stat().st_size > MAX_OUTPUT_BYTES:
++            raise ParseFailure("parser_output_invalid", "too large")
++        try:
++            report: dict[str, Any] = json.loads(out_path.read_text(encoding="utf-8"))
++        except (ValueError, UnicodeDecodeError) as exc:
++            raise ParseFailure("parser_output_invalid", "not JSON") from exc
++        return report
++    finally:
++        shutil.rmtree(tmp_root, ignore_errors=True)
++
++
++def _kill_group(pid: int) -> None:
++    """killpg над уже умершей группой не должен маскировать исходную ошибку."""
++    with contextlib.suppress(ProcessLookupError):
++        os.killpg(pid, signal.SIGKILL)
++
++
++def unexpected_env_keys(report: dict[str, Any]) -> list[str]:
++    """Ключи окружения worker'а вне allowlist (не считая добавленных ОС/лаунчером)."""
++    keys = set(report.get("environment_keys", [])) - ENV_ALLOWLIST_KEYS
++    return sorted(key for key in keys if not key.startswith(ENV_OS_MANAGED_PREFIXES))
++
++
++def _to_result(report: dict[str, Any]) -> ParseResult:
++    leaked = unexpected_env_keys(report)
++    if leaked:
++        raise ParseFailure("parser_env_leak", ", ".join(leaked))
++    if not report.get("ok"):
++        error = report.get("error") or {}
++        raise ParseFailure(str(error.get("code", "parse_corrupted")))
++    sections = tuple(
++        Section(name=str(item["name"]), text=str(item["text"]))
++        for item in report.get("sections", [])
++    )
++    return ParseResult(
++        text=str(report["text"]),
++        sections=sections,
++        language=str(report.get("language", "en")),
++        pages=int(report.get("pages", 0)),
++        warnings=tuple(str(w) for w in report.get("warnings", [])),
++    )
++
++
++async def parse_resume_bytes(
++    data: bytes,
++    *,
++    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
++    command: Sequence[str] | None = None,
++    preexec_fn: Callable[[], None] | None = _apply_rlimits,
++) -> ParseResult:
++    """Байты резюме → текст/секции/язык. Ошибка — ParseFailure со стабильным кодом."""
++    if detect_file_type(data) is None:
++        raise ParseFailure("parse_unsupported_type")
++    report = await run_worker(
++        data, command=command, timeout_seconds=timeout_seconds, preexec_fn=preexec_fn
++    )
++    return _to_result(report)
+diff --git a/backend/app/modules/resume_intelligence/parser/sections.py b/backend/app/modules/resume_intelligence/parser/sections.py
+new file mode 100644
+index 0000000..c04f37c
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/parser/sections.py
+@@ -0,0 +1,102 @@
++"""Чистая обработка текста: unicode-нормализация, разметка секций, язык документа.
++
++Только stdlib. Детерминированные эвристики (AI_DESIGN §3.1 п.2, STAGE_2_PLAN S2.3).
++"""
++
++import unicodedata
++from typing import Any
++
++# Заголовки секций RU/EN. При сопоставлении ключи проверяются от длинных к коротким,
++# чтобы "опыт работы" не съедал заголовок "опыт".
++_HEADINGS: dict[str, tuple[str, ...]] = {
++    "experience": (
++        "work experience",
++        "professional experience",
++        "experience",
++        "employment history",
++        "employment",
++        "опыт работы",
++        "профессиональный опыт",
++        "опыт",
++    ),
++    "education": ("education and training", "education", "образование", "обучение"),
++    "skills": (
++        "technical skills",
++        "skills and competencies",
++        "key skills",
++        "skills",
++        "технические навыки",
++        "ключевые навыки",
++        "навыки",
++    ),
++    "projects": ("personal projects", "projects", "проекты"),
++    "certifications": ("certifications", "certificates", "сертификаты"),
++    "languages": ("languages", "языки"),
++    "summary": (
++        "professional summary",
++        "summary",
++        "profile",
++        "about me",
++        "objective",
++        "about",
++        "обо мне",
++        "резюме",
++    ),
++}
++_HEADING_MAX_CHARS = 40
++_HEADING_MAX_WORDS = 4
++
++
++def normalize_document_text(text: str) -> str:
++    """NFKC; убрать control-символы (кроме `\\n`, `\\t`); схлопнуть пробелы; без пустых строк."""
++    text = unicodedata.normalize("NFKC", text)
++    cleaned = "".join(
++        ch for ch in text if ch in "\n\t" or not unicodedata.category(ch).startswith("C")
++    )
++    lines = [" ".join(line.split()) for line in cleaned.splitlines()]
++    return "\n".join(line for line in lines if line)
++
++
++def _heading_name(line: str) -> str | None:
++    """Имя секции, если строка — заголовок; иначе None."""
++    normalized = line.casefold().rstrip(":").strip()
++    if not normalized or len(normalized) > _HEADING_MAX_CHARS:
++        return None
++    for name, keys in _HEADINGS.items():
++        for key in keys:
++            if normalized == key or (
++                normalized.startswith(key + " ") and len(normalized.split()) <= _HEADING_MAX_WORDS
++            ):
++                return name
++    return None
++
++
++def split_sections(text: str) -> list[dict[str, str]]:
++    """Разбить текст на секции по эвристике заголовков; до первого заголовка — `header`."""
++    sections: list[dict[str, Any]] = [{"name": "header", "lines": []}]
++    for line in text.splitlines():
++        heading = _heading_name(line)
++        if heading is not None:
++            # соседние заголовки одной секции ("Experience", затем "Employment") не дублируют её
++            if sections[-1]["name"] != heading:
++                sections.append({"name": heading, "lines": []})
++            continue
++        sections[-1]["lines"].append(line)
++    return [
++        {"name": section["name"], "text": "\n".join(section["lines"])}
++        for section in sections
++        if section["lines"]
++    ]
++
++
++def detect_language(text: str) -> str:
++    """`ru` | `en` по доле кириллицы среди буквенных символов.
++
++    RU-резюме содержат английские термины (Python, FastAPI), но кириллица в них
++    преобладает; EN-резюме с парой русских слов остаётся `en`. Порог 25%.
++    """
++    cyrillic = sum(1 for ch in text if "\u0400" <= ch <= "\u04ff")
++    latin = sum(1 for ch in text if ch.isascii() and ch.isalpha())
++    if cyrillic > 0 and cyrillic * 4 >= cyrillic + latin:
++        return "ru"
++    return "en"
+diff --git a/backend/app/modules/resume_intelligence/parser/worker.py b/backend/app/modules/resume_intelligence/parser/worker.py
+new file mode 100644
+index 0000000..c371ab7
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/parser/worker.py
+@@ -0,0 +1,172 @@
++"""Standalone-скрипт парсинга: выполняется В ИЗОЛИРОВАННОМ SUBPROCESS (runner.py).
++
++Ограничения пакета (проверяет tests/unit/test_parser_isolation.py):
++- импортирует только stdlib, pypdf, defusedxml и соседние модули `parser/`;
++  никаких импортов `app.core` / `app.llm` / других модулей (в окружении нет секретов,
++  и парсер не должен уметь их читать);
++- никакого сетевого кода (SECURITY §6.1: «отсутствие сетевого кода закрепляется тестом»).
++
++Протокол: argv = [input_path, output_path]. Отчёт всегда пишется в output_path (JSON),
++exit code 0 — даже для обработанных ошибок (в отчёте `ok: false`). Ненулевой exit —
++только авария процесса (runner маппит в parser_crashed).
++"""
++
++import json
++import os
++import sys
++import zipfile
++from io import BytesIO
++from pathlib import Path
++from typing import Any
++
++from app.modules.resume_intelligence.parser.contracts import (
++    MAX_COMPRESSION_RATIO,
++    MAX_DOCX_DECLARED_BYTES,
++    MAX_DOCX_ENTRIES,
++    MAX_DOCX_ENTRY_BYTES,
++    MAX_PDF_PAGES,
++    MIN_TEXT_CHARS,
++    RATIO_MIN_FILE_BYTES,
++    detect_file_type,
++    is_unsafe_zip_name,
++)
++from app.modules.resume_intelligence.parser.errors import ParseFailure
++from app.modules.resume_intelligence.parser.sections import (
++    detect_language,
++    normalize_document_text,
++    split_sections,
++)
++
++_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
++_DOCUMENT_XML = "word/document.xml"
++_CHUNK = 1024 * 1024
++
++
++def _read_capped(archive: zipfile.ZipFile, name: str, cap: int) -> bytes:
++    """Прочитать запись с жёстким лимитом ФАКТИЧЕСКИ распакованных байт (zip-bomb)."""
++    chunks: list[bytes] = []
++    total = 0
++    with archive.open(name) as handle:
++        while True:
++            chunk = handle.read(_CHUNK)
++            if not chunk:
++                return b"".join(chunks)
++            total += len(chunk)
++            if total > cap:
++                raise ParseFailure("decompression_limit", f"{name} exceeds {cap} bytes")
++            chunks.append(chunk)
++
++
++def _check_archive(archive: zipfile.ZipFile) -> None:
++    infos = archive.infolist()
++    if any(is_unsafe_zip_name(info.filename) for info in infos):
++        raise ParseFailure("parse_zip_unsafe")
++    if len(infos) > MAX_DOCX_ENTRIES:
++        raise ParseFailure("decompression_limit", f"{len(infos)} entries")
++    if sum(info.file_size for info in infos) > MAX_DOCX_DECLARED_BYTES:
++        raise ParseFailure("decompression_limit", "declared size")
++    for info in infos:
++        if (
++            info.file_size > RATIO_MIN_FILE_BYTES
++            and info.compress_size > 0
++            and info.file_size / info.compress_size > MAX_COMPRESSION_RATIO
++        ):
++            raise ParseFailure("decompression_limit", f"compression ratio {info.filename!r}")
++
++
++def extract_pdf(data: bytes) -> tuple[str, int]:
++    from pypdf import PdfReader
++
++    try:
++        reader = PdfReader(BytesIO(data))
++        if reader.is_encrypted:
++            raise ParseFailure("parse_encrypted")
++        pages = list(reader.pages)
++    except ParseFailure:
++        raise
++    except Exception as exc:  # pypdf.PdfReadError и др.
++        raise ParseFailure("parse_corrupted", type(exc).__name__) from exc
++    if len(pages) > MAX_PDF_PAGES:
++        raise ParseFailure("parse_too_many_pages", f"{len(pages)} pages")
++    parts: list[str] = []
++    for page in pages:
++        try:
++            parts.append(page.extract_text() or "")
++        except Exception as exc:
++            raise ParseFailure("parse_corrupted", type(exc).__name__) from exc
++    return "\n".join(parts), len(pages)
++
++
++def extract_docx(data: bytes) -> str:
++    from defusedxml import ElementTree as SafeET  # type: ignore[import-untyped]
++
++    try:
++        with zipfile.ZipFile(BytesIO(data)) as archive:
++            _check_archive(archive)
++            if _DOCUMENT_XML not in archive.namelist():
++                raise ParseFailure("parse_corrupted", "no document.xml")
++            raw = _read_capped(archive, _DOCUMENT_XML, MAX_DOCX_ENTRY_BYTES)
++    except zipfile.BadZipFile as exc:
++        raise ParseFailure("parse_corrupted", "BadZipFile") from exc
++    upper = raw.upper()
++    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
++        raise ParseFailure("parse_xml_forbidden")  # XXE-off (SECURITY §6.1)
++    try:
++        root = SafeET.fromstring(raw)
++    except Exception as exc:  # DefusedXmlException / ParseError
++        raise ParseFailure(
++            "parse_xml_forbidden" if "Forbidden" in type(exc).__name__ else "parse_corrupted"
++        ) from exc
++    lines = []
++    for paragraph in root.iter(f"{_W_NS}p"):
++        line = "".join(node.text or "" for node in paragraph.iter(f"{_W_NS}t")).strip()
++        if line:
++            lines.append(line)
++    return "\n".join(lines)
++
++
++def parse_document(data: bytes) -> dict[str, Any]:
++    """Байты файла → отчёт об успехе (без служебных полей)."""
++    file_type = detect_file_type(data)
++    if file_type is None:
++        raise ParseFailure("parse_unsupported_type")
++    if file_type == "pdf":
++        raw_text, pages = extract_pdf(data)
++    else:
++        raw_text, pages = extract_docx(data), 0
++    text = normalize_document_text(raw_text)
++    if len(text.strip()) < MIN_TEXT_CHARS:
++        raise ParseFailure("parse_notext", f"{len(text.strip())} chars")
++    return {
++        "ok": True,
++        "text": text,
++        "sections": split_sections(text),
++        "language": detect_language(text),
++        "pages": pages,
++        "warnings": [],
++    }
++
++
++def _failure_report(failure: ParseFailure, environment_keys: list[str]) -> dict[str, Any]:
++    return {"ok": False, "error": failure.to_dict(), "environment_keys": environment_keys}
++
++
++def main(argv: list[str]) -> int:
++    in_path, out_path = argv[0], argv[1]
++    environment_keys = sorted(os.environ)
++    report: dict[str, Any]
++    try:
++        report = {
++            **parse_document(Path(in_path).read_bytes()),
++            "environment_keys": environment_keys,
++        }
++    except ParseFailure as failure:
++        report = _failure_report(failure, environment_keys)
++    except Exception:  # авария библиотеки не должна ронять процесс без отчёта
++        report = _failure_report(ParseFailure("parse_corrupted"), environment_keys)
++    Path(out_path).write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
+diff --git a/backend/app/modules/resume_intelligence/pipeline.py b/backend/app/modules/resume_intelligence/pipeline.py
+new file mode 100644
+index 0000000..f19a59a
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/pipeline.py
+@@ -0,0 +1,165 @@
++"""Фоновый пайплайн резюме (STAGE_2_PLAN §4.3): parse в subprocess → статус + аудит.
++
++Правила:
++- запускается как background-задача ПОСЛЕ явного commit'а запроса (F-5 в docs/plan);
++- НИКОГДА не бросает исключений: любая ошибка → resume.failed + audit resume.failed;
++- транзакции короткие, разбор файла — вне транзакций; текст резюме не логируется (PII).
++"""
++
++import asyncio
++import uuid
++from dataclasses import dataclass
++from datetime import UTC, datetime
++
++import structlog
++from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
++
++from app.core.config import Settings
++from app.core.storage import Storage
++from app.core.storage_errors import StorageError
++from app.modules.identity.api.audit import append_audit
++from app.modules.resume_intelligence import repository
++from app.modules.resume_intelligence.parser.errors import ParseFailure
++from app.modules.resume_intelligence.parser.runner import parse_resume_bytes
++
++__all__ = ["PipelineDeps", "run_resume_pipeline"]
++
++_LOGGER = structlog.get_logger("resume.pipeline")
++# Глобальный предел параллельных parse (STAGE_2_PLAN §2.1 п.10)
++_SLOTS = asyncio.Semaphore(2)
++_STORAGE_ERROR_MESSAGE = "Resume file is unavailable in storage"
++
++
++@dataclass(frozen=True)
++class PipelineDeps:
++    session_factory: async_sessionmaker[AsyncSession]
++    storage: Storage
++    settings: Settings
++
++
++async def run_resume_pipeline(
++    deps: PipelineDeps, *, resume_id: uuid.UUID, user_id: uuid.UUID
++) -> None:
++    """Фоновая задача: parsing → parsed|failed. Исключений наружу не бросает."""
++    try:
++        async with _SLOTS:
++            await _run(deps, resume_id=resume_id, user_id=user_id)
++    except Exception as exc:  # страховка: статус всегда получает финальное значение
++        _LOGGER.error(
++            "resume_pipeline_unexpected_error",
++            resume_id=str(resume_id),
++            error=type(exc).__name__,
++            exc_info=True,
++        )
++        await _mark_failed(
++            deps,
++            resume_id=resume_id,
++            user_id=user_id,
++            code="internal_error",
++            message="Parsing failed",
++        )
++
++
++async def _run(deps: PipelineDeps, *, resume_id: uuid.UUID, user_id: uuid.UUID) -> None:
++    async with deps.session_factory() as session:
++        resume = await repository.get_by_id(session, user_id=user_id, resume_id=resume_id)
++        if resume is None or resume.status != "parsing":
++            _LOGGER.warning(
++                "resume_pipeline_precondition_failed",
++                resume_id=str(resume_id),
++                status=None if resume is None else resume.status,
++            )
++            return
++        file_key = resume.file_key
++
++    try:
++        data = await deps.storage.get_object(file_key)
++        result = await parse_resume_bytes(data)
++    except ParseFailure as exc:
++        await _mark_failed(
++            deps, resume_id=resume_id, user_id=user_id, code=exc.code, message=exc.message
++        )
++        return
++    except StorageError:
++        _LOGGER.warning("resume_pipeline_storage_error", resume_id=str(resume_id))
++        await _mark_failed(
++            deps,
++            resume_id=resume_id,
++            user_id=user_id,
++            code="storage_error",
++            message=_STORAGE_ERROR_MESSAGE,
++        )
++        return
++
++    try:
++        async with deps.session_factory() as session:
++            resume = await repository.get_by_id(session, user_id=user_id, resume_id=resume_id)
++            if resume is None or resume.status != "parsing":
++                return
++            await repository.set_status(
++                session,
++                resume,
++                "parsed",
++                parsed_at=datetime.now(UTC),
++                language=result.language,
++            )
++            await append_audit(
++                session,
++                user_id=user_id,
++                action="resume.parsed",
++                resource_type="resume",
++                resource_id=resume_id,
++                context={"pages": result.pages, "sections": len(result.sections)},
++            )
++            await session.commit()
++    except Exception as exc:  # БД недоступна — переводим в failed отдельной транзакцией
++        _LOGGER.error(
++            "resume_pipeline_commit_error",
++            resume_id=str(resume_id),
++            error=type(exc).__name__,
++            exc_info=True,
++        )
++        await _mark_failed(
++            deps,
++            resume_id=resume_id,
++            user_id=user_id,
++            code="internal_error",
++            message="Parsing failed",
++        )
++        return
++    _LOGGER.info(
++        "resume_parsed", resume_id=str(resume_id), language=result.language, pages=result.pages
++    )
++
++
++async def _mark_failed(
++    deps: PipelineDeps, *, resume_id: uuid.UUID, user_id: uuid.UUID, code: str, message: str
++) -> None:
++    """Отдельная короткая транзакция; собственные ошибки только логируем."""
++    try:
++        async with deps.session_factory() as session:
++            resume = await repository.get_by_id(session, user_id=user_id, resume_id=resume_id)
++            if resume is None or resume.status != "parsing":
++                return
++            await repository.set_status(
++                session,
++                resume,
++                "failed",
++                parse_error={"code": code, "message": message, "retried": False},
++            )
++            await append_audit(
++                session,
++                user_id=user_id,
++                action="resume.failed",
++                resource_type="resume",
++                resource_id=resume_id,
++                context={"code": code},
++            )
++            await session.commit()
++    except Exception as exc:  # статус останется parsing — его закроет watchdog при старте (S2.4b)
++        _LOGGER.error(
++            "resume_pipeline_mark_failed_error",
++            resume_id=str(resume_id),
++            error=type(exc).__name__,
++            exc_info=True,
++        )
+diff --git a/backend/app/modules/resume_intelligence/repository.py b/backend/app/modules/resume_intelligence/repository.py
+index c990b11..1df0ab3 100644
+--- a/backend/app/modules/resume_intelligence/repository.py
++++ b/backend/app/modules/resume_intelligence/repository.py
+@@ -5,21 +5,27 @@ Q-8 (delete_resume): confirmed-факты переживают удаление
+ """
+ 
+ import uuid
++from datetime import datetime
+ from typing import Any
+ 
+-from sqlalchemy import func, select, update
++from sqlalchemy import and_, func, or_, select, update
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from app.modules.resume_intelligence.models import ProfileFact, Resume
+ 
+ __all__ = [
++    "claim_reparse",
+     "create_fact",
+     "create_resume",
+     "delete_resume",
++    "facts_summary",
++    "get_by_checksum",
+     "get_by_id",
+     "get_fact_by_id",
+     "list_facts",
+     "list_resumes",
++    "list_resumes_page",
++    "set_status",
+     "supersede_fact",
+     "update_fact",
+ ]
+@@ -139,3 +145,91 @@ async def count_draft_facts(session: AsyncSession, resume_id: uuid.UUID) -> int:
+         .where(ProfileFact.resume_id == resume_id, ProfileFact.status == "draft")
+     )
+     return int(result.scalar_one())
++
++
++# ---------- S2.3b: lifecycle API ----------
++
++
++async def get_by_checksum(
++    session: AsyncSession, *, user_id: uuid.UUID, checksum: str
++) -> Resume | None:
++    """Повторная загрузка того же файла → существующая запись (uq_resumes_user_checksum)."""
++    result = await session.execute(
++        select(Resume).where(Resume.user_id == user_id, Resume.checksum_sha256 == checksum)
++    )
++    return result.scalar_one_or_none()
++
++
++async def set_status(
++    session: AsyncSession,
++    resume: Resume,
++    status: str,
++    *,
++    parse_error: dict[str, Any] | None = None,
++    parsed_at: datetime | None = None,
++    language: str | None = None,
++) -> Resume:
++    """Переход статуса FSM (uploaded → parsing → parsed|failed) с сопутствующими полями."""
++    resume.status = status
++    resume.parse_error = parse_error
++    if parsed_at is not None:
++        resume.parsed_at = parsed_at
++    if language is not None:
++        resume.language = language
++    await session.flush()
++    await session.refresh(resume)
++    return resume
++
++
++async def list_resumes_page(
++    session: AsyncSession,
++    *,
++    user_id: uuid.UUID,
++    limit: int,
++    before: tuple[datetime, uuid.UUID] | None,
++) -> list[Resume]:
++    """Keyset-пагинация (created_at DESC, id DESC): строки строго «раньше» курсора."""
++    statement = select(Resume).where(Resume.user_id == user_id)
++    if before is not None:
++        cursor_at, cursor_id = before
++        statement = statement.where(
++            or_(
++                Resume.created_at < cursor_at,
++                and_(Resume.created_at == cursor_at, Resume.id < cursor_id),
++            )
++        )
++    statement = statement.order_by(Resume.created_at.desc(), Resume.id.desc()).limit(limit)
++    result = await session.execute(statement)
++    return list(result.scalars().all())
++
++
++async def facts_summary(session: AsyncSession, resume_id: uuid.UUID) -> dict[tuple[str, str], int]:
++    """Число фактов резюме по (status, fact_type) — для factsSummary в API."""
++    result = await session.execute(
++        select(ProfileFact.status, ProfileFact.fact_type, func.count())
++        .where(ProfileFact.resume_id == resume_id)
++        .group_by(ProfileFact.status, ProfileFact.fact_type)
++    )
++    return {(str(status), str(fact_type)): int(count) for status, fact_type, count in result.all()}
++
++
++async def claim_reparse(
++    session: AsyncSession, *, user_id: uuid.UUID, resume_id: uuid.UUID
++) -> Resume | None:
++    """Атомарный claim reparse: parsed|failed → parsing; None — идёт другой parse (409)."""
++    result = await session.execute(
++        update(Resume)
++        .where(
++            Resume.id == resume_id,
++            Resume.user_id == user_id,
++            Resume.status.in_(["parsed", "failed"]),
++        )
++        .values(status="parsing", parse_error=None)
++    )
++    if int(getattr(result, "rowcount", 0) or 0) == 0:
++        return None
++    resume = await get_by_id(session, user_id=user_id, resume_id=resume_id)
++    if resume is None:
++        return None
++    await session.refresh(resume)
++    return resume
+diff --git a/backend/app/modules/resume_intelligence/service.py b/backend/app/modules/resume_intelligence/service.py
+new file mode 100644
+index 0000000..9b7cea5
+--- /dev/null
++++ b/backend/app/modules/resume_intelligence/service.py
+@@ -0,0 +1,231 @@
++"""Сценарии resume_intelligence (STAGE_2_PLAN §4.3, §11).
++
++Транзакционная граница: upload / delete / reparse коммитят ЯВНО до планирования
++background-задачи — в FastAPI 0.162 teardown зависимостей с yield (commit в
++get_session) выполняется ПОСЛЕ background-задач (F-5, docs/plan/README.md).
++"""
++
++import base64
++import binascii
++import contextlib
++import json
++import uuid
++from datetime import datetime
++from typing import Any
++
++import structlog
++from sqlalchemy.exc import IntegrityError
++from sqlalchemy.ext.asyncio import AsyncSession
++from uuid6 import uuid7
++
++from app.core.config import Settings
++from app.core.errors import ConflictError, NotFoundError, ValidationError
++from app.core.storage import Storage
++from app.core.storage_errors import StorageError
++from app.modules.career_profile import service as profile_service
++from app.modules.identity.api.audit import append_audit
++from app.modules.resume_intelligence import files, repository
++from app.modules.resume_intelligence.models import Resume
++
++__all__ = [
++    "build_facts_summary",
++    "decode_cursor",
++    "delete_object_best_effort",
++    "delete_resume",
++    "encode_cursor",
++    "get_resume",
++    "get_resume_file",
++    "list_resumes",
++    "request_reparse",
++    "upload_resume",
++]
++
++_LOGGER = structlog.get_logger("resume.service")
++_PRESIGN_TTL_CAP_SECONDS = 900
++
++
++async def upload_resume(
++    session: AsyncSession,
++    storage: Storage,
++    *,
++    user_id: uuid.UUID,
++    data: bytes,
++    declared_mime: str | None,
++    filename: str | None,
++    request_id: str | None,
++) -> tuple[Resume, bool]:
++    """Валидация → S3 put → INSERT (uploaded→parsing) + audit → ЯВНЫЙ commit.
++
++    Возвращает (resume, created). Повтор того же файла (checksum) → (existing, False).
++    """
++    upload = files.validate_upload(data, declared_mime=declared_mime, filename=filename)
++    existing = await repository.get_by_checksum(session, user_id=user_id, checksum=upload.checksum)
++    if existing is not None:
++        return existing, False
++
++    profile_id = await profile_service.ensure_default_profile_id(session, user_id=user_id)
++    resume_id = uuid7()
++    # Ключ генерирует сервер: users/{uid}/resumes/{id}/{sanitized} (SECURITY §4)
++    file_key = f"users/{user_id}/resumes/{resume_id}/{upload.filename}"
++    await storage.put_object(file_key, data, upload.mime_type)
++    try:
++        resume = await repository.create_resume(
++            session,
++            id=resume_id,
++            user_id=user_id,
++            career_profile_id=profile_id,
++            file_key=file_key,
++            filename=upload.filename,
++            mime_type=upload.mime_type,
++            size_bytes=len(data),
++            checksum_sha256=upload.checksum,
++            status="uploaded",
++        )
++        await repository.set_status(session, resume, "parsing")
++        await append_audit(
++            session,
++            user_id=user_id,
++            action="resume.uploaded",
++            resource_type="resume",
++            resource_id=resume_id,
++            request_id=request_id,
++            context={"sizeBytes": len(data), "mimeType": upload.mime_type},
++        )
++        await session.commit()
++    except IntegrityError:
++        # Конкурентная загрузка того же файла: победитель уже закоммитил (uq user+checksum)
++        await session.rollback()
++        with contextlib.suppress(StorageError):
++            await storage.delete_object(file_key)
++        existing = await repository.get_by_checksum(
++            session, user_id=user_id, checksum=upload.checksum
++        )
++        if existing is None:
++            raise
++        return existing, False
++    except Exception:
++        # S3-объект без записи в БД не должен оставаться («сирота»)
++        with contextlib.suppress(StorageError):
++            await storage.delete_object(file_key)
++        raise
++    return resume, True
++
++
++async def get_resume(session: AsyncSession, *, user_id: uuid.UUID, resume_id: uuid.UUID) -> Resume:
++    """Резюме владельца; чужой id → NotFoundError (404, не раскрываем существование)."""
++    resume = await repository.get_by_id(session, user_id=user_id, resume_id=resume_id)
++    if resume is None:
++        raise NotFoundError
++    return resume
++
++
++def encode_cursor(resume: Resume) -> str:
++    payload = json.dumps({"at": resume.created_at.isoformat(), "id": str(resume.id)})
++    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
++
++
++def decode_cursor(cursor: str | None) -> tuple[datetime, uuid.UUID] | None:
++    """Opaque-курсор → (created_at, id); битый курсор → 422 validation_error."""
++    if not cursor:
++        return None
++    try:
++        padded = cursor + "=" * (-len(cursor) % 4)
++        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
++        created_at = datetime.fromisoformat(str(payload["at"]))
++        return created_at, uuid.UUID(str(payload["id"]))
++    except (ValueError, KeyError, TypeError, binascii.Error) as exc:
++        raise ValidationError(
++            code="validation_error",
++            details={"errors": [{"loc": ["cursor"], "msg": "invalid cursor"}]},
++        ) from exc
++
++
++async def list_resumes(
++    session: AsyncSession, *, user_id: uuid.UUID, limit: int, cursor: str | None
++) -> tuple[list[Resume], str | None]:
++    """Список владельца (keyset, новые первыми) + курсор следующей страницы или None."""
++    before = decode_cursor(cursor)
++    rows = await repository.list_resumes_page(
++        session, user_id=user_id, limit=limit + 1, before=before
++    )
++    has_more = len(rows) > limit
++    next_cursor = encode_cursor(rows[limit - 1]) if has_more else None
++    return rows[:limit], next_cursor
++
++
++async def build_facts_summary(session: AsyncSession, resume_id: uuid.UUID) -> dict[str, Any]:
++    """factsSummary: total, по статусам (draft/confirmed/rejected) и по типам."""
++    counts = await repository.facts_summary(session, resume_id)
++    by_type: dict[str, int] = {}
++    statuses = {"draft": 0, "confirmed": 0, "rejected": 0}
++    for (status, fact_type), count in counts.items():
++        by_type[fact_type] = by_type.get(fact_type, 0) + count
++        if status in statuses:
++            statuses[status] += count
++    return {"total": sum(counts.values()), **statuses, "byType": by_type}
++
++
++async def get_resume_file(
++    session: AsyncSession,
++    storage: Storage,
++    settings: Settings,
++    *,
++    user_id: uuid.UUID,
++    resume_id: uuid.UUID,
++) -> tuple[str, int, Resume]:
++    """Presigned URL только владельцу (проверка владения до выдачи), TTL ≤ 900 (SECURITY §3.5)."""
++    resume = await get_resume(session, user_id=user_id, resume_id=resume_id)
++    ttl = min(settings.storage_presign_ttl, _PRESIGN_TTL_CAP_SECONDS)
++    url = await storage.presign_get(resume.file_key, ttl_seconds=ttl)
++    return url, ttl, resume
++
++
++async def delete_resume(
++    session: AsyncSession, *, user_id: uuid.UUID, resume_id: uuid.UUID, request_id: str | None
++) -> str:
++    """DELETE: confirmed-факты переживают (Q-8), draft — каскад; ЯВНЫЙ commit.
++
++    Возвращает S3-ключ: объект удаляется вызывающим ПОСЛЕ коммита (best-effort).
++    """
++    resume = await get_resume(session, user_id=user_id, resume_id=resume_id)
++    file_key = resume.file_key
++    kept = await repository.delete_resume(session, user_id=user_id, resume_id=resume_id)
++    await append_audit(
++        session,
++        user_id=user_id,
++        action="resume.deleted",
++        resource_type="resume",
++        resource_id=resume_id,
++        request_id=request_id,
++        context={"factsKept": kept},
++    )
++    await session.commit()
++    return file_key
++
++
++async def delete_object_best_effort(storage: Storage, key: str) -> None:
++    """Background: удалить объект из S3; неудача — WARNING (повтор — команда чистки)."""
++    try:
++        await storage.delete_object(key)
++    except StorageError:
++        _LOGGER.warning("resume_object_delete_failed", key=key)
++
++
++async def request_reparse(
++    session: AsyncSession, *, user_id: uuid.UUID, resume_id: uuid.UUID, request_id: str | None
++) -> Resume:
++    """Reparse: атомарный claim parsed|failed → parsing; идёт parse → ConflictError (409)."""
++    resume = await get_resume(session, user_id=user_id, resume_id=resume_id)
++    claimed = await repository.claim_reparse(session, user_id=user_id, resume_id=resume_id)
++    if claimed is None:
++        raise ConflictError(details={"status": resume.status})
++    await append_audit(
++        session,
++        user_id=user_id,
++        action="resume.reparse_requested",
++        resource_type="resume",
++        resource_id=resume_id,
++        request_id=request_id,
++    )
++    await session.commit()
++    return claimed
+diff --git a/backend/pyproject.toml b/backend/pyproject.toml
+index 510324b..999e7cb 100644
+--- a/backend/pyproject.toml
++++ b/backend/pyproject.toml
+@@ -14,7 +14,10 @@ dependencies = [
+     "redis>=5.2,<7.0",
+     "alembic>=1.14,<2.0",
+     "argon2-cffi>=23.1,<25.0",
++    "defusedxml>=0.7.1,<1.0",
+     "pyjwt>=2.10,<3.0",
++    "python-multipart>=0.0.20,<1.0",
++    "pypdf>=4.0,<9.0",
+     "uuid6>=2024.7,<2027.0",
+     "aioboto3>=15.5.0",
+ ]
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+index 22573d8..9115173 100644
+--- a/backend/tests/conftest.py
++++ b/backend/tests/conftest.py
+@@ -20,11 +20,13 @@ from pathlib import Path
+ from typing import Any
+ 
+ import pytest
++from fastapi import FastAPI
+ from fastapi.testclient import TestClient
+ from sqlalchemy import text
+ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+ 
+ from app.core.db import create_db_engine
++from app.core.ratelimit import NoOpRateLimiter
+ 
+ _TEST_ENV = {
+     "CP_APP_ENV": "local",
+@@ -38,7 +40,12 @@ for _key, _value in _TEST_ENV.items():
+     os.environ.setdefault(_key, _value)
+ 
+ from app.main import create_app  # noqa: E402
+-from tests.fakes import FakeEngine, FakeRedis  # noqa: E402
++from tests.fakes import (  # noqa: E402
++    FakeEngine,
++    FakeRedis,
++    FakeStorage,
++)
++from tests.helpers.auth import test_settings  # noqa: E402
+ 
+ BOOTSTRAP_SQL = (
+     Path(__file__).resolve().parent.parent / "docker" / "db" / "bootstrap.sql"
+@@ -51,6 +58,30 @@ def client() -> TestClient:
+     return TestClient(create_app(db_engine=FakeEngine(), redis_client=FakeRedis()))
+ 
+ 
++# ---------- Приложение на реальной PG + FakeStorage (интеграционные тесты API S2.3b+) ----------
++
++
++@pytest.fixture
++def app_client_factory(pg: dict[str, str]) -> Iterator[Any]:
++    """Фабрика (TestClient, FakeStorage) на реальной PG (роль cp_app); overrides — настройки."""
++
++    def make(**overrides: Any) -> tuple[TestClient, FakeStorage]:
++        engine = create_db_engine(pg["app"])
++        storage = FakeStorage()
++        app: FastAPI = create_app(
++            settings=test_settings(pg, **overrides),
++            db_engine=engine,
++            redis_client=FakeRedis(),
++            rate_limiter=NoOpRateLimiter(),
++            storage=storage,
++        )
++        client = TestClient(app)
++        client.state_engine = engine  # type: ignore[attr-defined]
++        return client, storage
++
++    yield make
++
++
+ # ---------- PostgreSQL (интеграционные тесты S1.2+) ----------
+ 
+ 
+diff --git a/backend/tests/fakes.py b/backend/tests/fakes.py
+index 8de8472..8dd565f 100644
+--- a/backend/tests/fakes.py
++++ b/backend/tests/fakes.py
+@@ -48,3 +48,42 @@ class FakeRedis:
+         if not self.healthy:
+             raise RuntimeError("redis is down")
+         return True
++
++
++class FakeStorage:
++    """Соответствует Protocol Storage (S2.3b): in-memory, без сети."""
++
++    def __init__(self) -> None:
++        self.objects: dict[str, tuple[bytes, str]] = {}
++        self.presigned: list[tuple[str, int]] = []
++        self.deleted: list[str] = []
++        self.fail_put: Exception | None = None
++
++    async def put_object(self, key: str, data: bytes, content_type: str) -> None:
++        if self.fail_put is not None:
++            raise self.fail_put
++        self.objects[key] = (data, content_type)
++
++    async def get_object(self, key: str) -> bytes:
++        if key not in self.objects:
++            from app.core.storage_errors import StorageNotFoundError
++
++            raise StorageNotFoundError(f"storage: fake missing {key}")
++        return self.objects[key][0]
++
++    async def presign_get(self, key: str, ttl_seconds: int = 900) -> str:
++        self.presigned.append((key, ttl_seconds))
++        return f"https://fake-storage.test/{key}?ttl={ttl_seconds}"
++
++    async def delete_object(self, key: str) -> None:
++        self.objects.pop(key, None)
++        self.deleted.append(key)
++
++    async def delete_prefix(self, prefix: str) -> int:
++        keys = [key for key in self.objects if key.startswith(prefix)]
++        for key in keys:
++            del self.objects[key]
++        return len(keys)
++
++    async def ensure_bucket(self) -> None:
++        return None
+diff --git a/backend/tests/helpers/__init__.py b/backend/tests/helpers/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/backend/tests/helpers/auth.py b/backend/tests/helpers/auth.py
+new file mode 100644
+index 0000000..637ffee
+--- /dev/null
++++ b/backend/tests/helpers/auth.py
+@@ -0,0 +1,73 @@
++"""Хелперы интеграционных тестов API: настройки, access-токен, посев данных.
++
++Инвариант: посев выполняется в СВОЁМ engine (отдельный event loop для sync-теста) —
++движок TestClient нельзя делить с asyncio.run (asyncpg: «attached to a different loop»).
++"""
++
++import asyncio
++import uuid
++from collections.abc import Awaitable, Callable
++
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.core.config import Settings
++from app.core.db import create_db_engine, create_session_factory
++from app.core.security.jwt import encode_access
++from app.core.security.passwords import hash_password
++from app.modules.identity import repository as identity_repo
++from app.modules.resume_intelligence import repository as resumes_repo
++
++TEST_JWT_SECRET = "integration-test-jwt-secret-0123456789abcdef"
++
++
++def test_settings(pg: dict[str, str], **overrides: object) -> Settings:
++    return Settings(
++        _env_file=None,
++        database_url=pg["app"],
++        redis_url="redis://localhost:6379/0",
++        jwt_secret=TEST_JWT_SECRET,
++        ratelimit_hmac_key="integration-test-hmac-key-0123456789abcdef",
++        **overrides,  # type: ignore[arg-type]
++    )
++
++
++def make_token(user_id: uuid.UUID) -> str:
++    return encode_access(user_id, "ru", 900, secret=TEST_JWT_SECRET)
++
++
++def auth(user_id: uuid.UUID) -> dict[str, str]:
++    return {"Authorization": f"Bearer {make_token(user_id)}"}
++
++
++def run_with_session[T](pg: dict[str, str], operation: Callable[[AsyncSession], Awaitable[T]]) -> T:
++    """Выполнить операцию с сессией cp_app в отдельном engine; commit при успехе."""
++
++    async def _run() -> T:
++        engine = create_db_engine(pg["app"])
++        try:
++            async with create_session_factory(engine)() as session:
++                result = await operation(session)
++                await session.commit()
++                return result
++        finally:
++            await engine.dispose()
++
++    return asyncio.run(_run())
++
++
++def seed_user(pg: dict[str, str], email: str) -> uuid.UUID:
++    async def operation(session: AsyncSession) -> uuid.UUID:
++        user = await identity_repo.create_user(
++            session, email=email, password_hash=hash_password("Str0ng-Passw0rd-Example")
++        )
++        return user.id
++
++    return run_with_session(pg, operation)
++
++
++def seed_fact(pg: dict[str, str], **fields: object) -> uuid.UUID:
++    async def operation(session: AsyncSession) -> uuid.UUID:
++        fact = await resumes_repo.create_fact(session, **fields)  # type: ignore[arg-type]
++        return fact.id
++
++    return run_with_session(pg, operation)
+diff --git a/backend/tests/helpers/files.py b/backend/tests/helpers/files.py
+new file mode 100644
+index 0000000..a558565
+--- /dev/null
++++ b/backend/tests/helpers/files.py
+@@ -0,0 +1,90 @@
++"""Генераторы файлов-фикстур: детерминированные, собираются кодом (бинарников в git нет)."""
++
++import zipfile
++from io import BytesIO
++
++W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
++
++
++def _pdf_escape(value: str) -> str:
++    return value.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
++
++
++def make_pdf(lines: list[str]) -> bytes:
++    """Одностраничный PDF (Helvetica/WinAnsi): одна строка текста на строку вывода.
++
++    Только latin-символы: кириллицу в PDF без встроенного CID-шрифта не получить,
++    поэтому RU-фикстуры — DOCX (make_docx).
++    """
++    content = ["BT", "/F1 11 Tf", "72 740 Td"]
++    for index, line in enumerate(lines):
++        if index:
++            content.append("0 -15 Td")
++        content.append(f"({_pdf_escape(line)}) Tj")
++    content.append("ET")
++    stream = "\n".join(content).encode("latin-1")
++    objects = [
++        b"<< /Type /Catalog /Pages 2 0 R >>",
++        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
++        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
++        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
++        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
++        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
++    ]
++    out = bytearray(b"%PDF-1.4\n")
++    offsets: list[int] = []
++    for number, body in enumerate(objects, start=1):
++        offsets.append(len(out))
++        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
++    xref = len(out)
++    out += f"xref\n0 {len(objects) + 1}\n".encode()
++    out += b"0000000000 65535 f \n"
++    for offset in offsets:
++        out += f"{offset:010d} 00000 n \n".encode()
++    out += (
++        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
++    )
++    return bytes(out)
++
++
++def make_docx(paragraphs: list[tuple[str, str | None]]) -> bytes:
++    """Минимальный DOCX: [(текст, стиль|None), ...]; стиль — например 'Heading1'."""
++    body = "".join(
++        ("<w:p><w:pPr><w:pStyle w:val='" + style + "'/></w:pPr>" if style else "<w:p>")
++        + "<w:r><w:t xml:space='preserve'>"
++        + text.replace("&", "&amp;").replace("<", "&lt;")
++        + "</w:t></w:r></w:p>"
++        for text, style in paragraphs
++    )
++    return make_zip(
++        {
++            "[Content_Types].xml": (
++                b'<?xml version="1.0" encoding="UTF-8"?>'
++                b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>'
++            ),
++            "word/document.xml": (
++                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
++                f'<w:document xmlns:w="{W_NS}"><w:body>{body}</w:body></w:document>'
++            ).encode(),
++        }
++    )
++
++
++def make_encrypted_pdf(lines: list[str], password: str = "secret") -> bytes:
++    from pypdf import PdfReader, PdfWriter
++
++    writer = PdfWriter()
++    writer.append(PdfReader(BytesIO(make_pdf(lines))))
++    writer.encrypt(user_password=password, owner_password=password)
++    out = BytesIO()
++    writer.write(out)
++    return out.getvalue()
++
++
++def make_zip(entries: dict[str, bytes], compression: int = zipfile.ZIP_DEFLATED) -> bytes:
++    """Произвольный zip-архив (небезопасные имена записей, bomb-фикстуры)."""
++    out = BytesIO()
++    with zipfile.ZipFile(out, "w", compression) as archive:
++        for name, payload in entries.items():
++            archive.writestr(name, payload)
++    return out.getvalue()
+diff --git a/backend/tests/integration/test_resumes_api.py b/backend/tests/integration/test_resumes_api.py
+new file mode 100644
+index 0000000..819ffa4
+--- /dev/null
++++ b/backend/tests/integration/test_resumes_api.py
+@@ -0,0 +1,359 @@
++"""S2.3b integration: /api/v1/resumes — реальная PG (роль cp_app), FakeStorage, subprocess-парсер.
++
++Background-пайплайн при TestClient выполняется ДО возврата ответа — после POST
++статус резюме уже финальный (docs/plan/README.md §10), sleep не нужен.
++"""
++
++import asyncio
++import uuid
++from collections.abc import Iterator
++from contextlib import contextmanager
++from typing import Any
++
++import pytest
++from fastapi.testclient import TestClient
++
++from app.core.storage_errors import StorageUnavailableError
++from tests.conftest import _truncate, fetch_all, run_write
++from tests.helpers.auth import auth, seed_fact, seed_user
++from tests.helpers.files import make_docx, make_pdf, make_zip
++
++PDF = make_pdf(
++    [
++        "Alex Engineer",
++        "Experience",
++        "Senior Python Developer at Acme Corp (2021 - 2024)",
++        "Skills",
++        "Python, FastAPI, Docker",
++    ]
++)
++DOCX = make_docx(
++    [
++        ("Иван Иванов", "Title"),
++        ("Опыт работы", "Heading1"),
++        ("Senior Frontend Developer @ Ромашка, март 2022 — настоящее время", None),
++        ("Навыки", "Heading1"),
++        ("TypeScript, React", None),
++    ]
++)
++DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
++_RESPONSE_KEYS = {
++    "id",
++    "status",
++    "filename",
++    "contentType",
++    "sizeBytes",
++    "language",
++    "parseError",
++    "createdAt",
++    "updatedAt",
++}
++_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
++
++
++@pytest.fixture(autouse=True)
++def _clean(pg: dict[str, str]) -> Iterator[None]:
++    asyncio.run(_truncate(pg["admin"]))
++    yield
++    asyncio.run(_truncate(pg["admin"]))
++
++
++@contextmanager
++def resume_app(make: Any) -> Iterator[tuple[TestClient, Any]]:
++    client, storage = make()
++    with client:
++        yield client, storage
++
++
++def _upload(
++    client: TestClient,
++    user_id: uuid.UUID,
++    data: bytes = PDF,
++    name: str = "cv.pdf",
++    mime: str = "application/pdf",
++) -> Any:
++    return client.post(
++        "/api/v1/resumes", headers=auth(user_id), files={"resume": (name, data, mime)}
++    )
++
++
++def _only_resume(pg: dict[str, str]) -> dict[str, Any]:
++    rows = fetch_all(pg["admin"], "SELECT id, career_profile_id FROM resumes")
++    assert len(rows) == 1
++    return dict(rows[0])
++
++
++def _audit_actions(pg: dict[str, str]) -> list[str]:
++    rows = fetch_all(pg["admin"], "SELECT action FROM audit_events ORDER BY created_at, id")
++    return [str(row["action"]) for row in rows]
++
++
++def _fact_base(pg: dict[str, str], user_id: uuid.UUID, resume_id: uuid.UUID) -> dict[str, Any]:
++    return {
++        "user_id": user_id,
++        "career_profile_id": _only_resume(pg)["career_profile_id"],
++        "resume_id": resume_id,
++    }
++
++
++def test_upload_requires_auth(app_client_factory: Any) -> None:
++    with resume_app(app_client_factory) as (client, _storage):
++        response = client.post(
++            "/api/v1/resumes", files={"resume": ("cv.pdf", PDF, "application/pdf")}
++        )
++    assert response.status_code == 401
++
++
++def test_upload_pdf_runs_pipeline_and_persists(app_client_factory: Any, pg: dict[str, str]) -> None:
++    with resume_app(app_client_factory) as (client, storage):
++        user_id = seed_user(pg, "a@example.com")
++        response = _upload(client, user_id)
++        assert response.status_code == 202, response.text
++        body = response.json()
++        assert set(body) == _RESPONSE_KEYS
++        assert body["status"] == "parsing"  # ответ 202 формируется до background-задачи
++        # TestClient выполняет background-задачу до возврата из post(): статус уже финальный
++        final = client.get(f"/api/v1/resumes/{body['id']}", headers=auth(user_id)).json()
++    assert final["status"] == "parsed"
++    assert final["language"] == "en"
++    assert final["parseError"] is None
++    assert final["factsSummary"]["total"] == 0
++    assert body["filename"] == "cv.pdf"
++    assert body["contentType"] == "application/pdf"
++    assert body["sizeBytes"] == len(PDF)
++
++    # S3: ключ генерирует сервер — users/{uid}/resumes/{id}/{sanitized} (SECURITY §4)
++    assert list(storage.objects) == [f"users/{user_id}/resumes/{body['id']}/cv.pdf"]
++    # авто-Default профиль при первой загрузке (Q-1)
++    profiles = fetch_all(pg["admin"], "SELECT name, is_active FROM career_profiles")
++    assert profiles == [{"name": "Default", "is_active": False}]
++    assert _audit_actions(pg) == ["resume.uploaded", "resume.parsed"]
++
++
++def test_upload_docx_russian(app_client_factory: Any, pg: dict[str, str]) -> None:
++    with resume_app(app_client_factory) as (client, _storage):
++        user_id = seed_user(pg, "ru@example.com")
++        response = _upload(client, user_id, DOCX, "resume.docx", DOCX_MIME)
++        assert response.status_code == 202, response.text
++        final = client.get(f"/api/v1/resumes/{response.json()['id']}", headers=auth(user_id)).json()
++    assert final["status"] == "parsed"
++    assert final["language"] == "ru"
++
++
++def test_upload_magic_mismatch_rejected(app_client_factory: Any, pg: dict[str, str]) -> None:
++    """PDF-байты, заявленные как DOCX → 422; ни S3-объекта, ни записи."""
++    with resume_app(app_client_factory) as (client, storage):
++        user_id = seed_user(pg, "m@example.com")
++        response = _upload(client, user_id, PDF, "cv.docx", DOCX_MIME)
++    assert response.status_code == 422
++    assert response.json()["error"]["code"] == "upload_type_mismatch"
++    assert storage.objects == {}
++    assert fetch_all(pg["admin"], "SELECT 1 FROM resumes") == []
++
++
++def test_upload_too_large_rejected(app_client_factory: Any, pg: dict[str, str]) -> None:
++    oversized = b"%PDF-1.4" + b"x" * (16 * 1024 * 1024)
++    with resume_app(app_client_factory) as (client, storage):
++        user_id = seed_user(pg, "big@example.com")
++        response = _upload(client, user_id, oversized)
++    assert response.status_code == 422
++    assert response.json()["error"]["code"] == "upload_too_large"
++    assert storage.objects == {}
++
++
++def test_upload_duplicate_returns_existing(app_client_factory: Any, pg: dict[str, str]) -> None:
++    """Checksum-дедуп: повтор того же файла → 200 с существующей записью (STAGE_2_PLAN §6)."""
++    with resume_app(app_client_factory) as (client, storage):
++        user_id = seed_user(pg, "d@example.com")
++        first = _upload(client, user_id)
++        second = _upload(client, user_id, PDF, "renamed.pdf")  # имя не влияет на дедуп
++    assert first.status_code == 202
++    assert second.status_code == 200
++    assert second.json()["id"] == first.json()["id"]
++    assert len(storage.objects) == 1
++    assert len(fetch_all(pg["admin"], "SELECT 1 FROM resumes")) == 1
++    assert _audit_actions(pg).count("resume.uploaded") == 1
++
++
++def test_upload_zip_bomb_rejected(app_client_factory: Any, pg: dict[str, str]) -> None:
++    document_xml = f'<w:document xmlns:w="{_W_NS}"/>'.encode()
++    bomb = make_zip(
++        {
++            "[Content_Types].xml": b"<Types/>",
++            "word/document.xml": document_xml,
++            "word/media/bomb.bin": b"\0" * (4 * 1024 * 1024),
++        }
++    )
++    with resume_app(app_client_factory) as (client, storage):
++        user_id = seed_user(pg, "z@example.com")
++        response = _upload(client, user_id, bomb, "bomb.docx", DOCX_MIME)
++    assert response.status_code == 422
++    assert response.json()["error"]["code"] == "upload_decompression_limit"
++    assert storage.objects == {}
++
++
++def test_storage_failure_returns_503_and_nothing_persisted(
++    app_client_factory: Any, pg: dict[str, str]
++) -> None:
++    with resume_app(app_client_factory) as (client, storage):
++        storage.fail_put = StorageUnavailableError("storage down")
++        user_id = seed_user(pg, "s@example.com")
++        response = _upload(client, user_id)
++    assert response.status_code == 503
++    assert response.json()["error"]["code"] == "external_service_error"
++    assert fetch_all(pg["admin"], "SELECT 1 FROM resumes") == []
++
++
++def test_tenant_isolation_matrix(app_client_factory: Any, pg: dict[str, str]) -> None:
++    """Чужой id → 404 на каждом эндпоинте (SECURITY §3: не раскрываем существование)."""
++    with resume_app(app_client_factory) as (client, storage):
++        owner = seed_user(pg, "owner@example.com")
++        stranger = seed_user(pg, "stranger@example.com")
++        resume_id = _upload(client, owner).json()["id"]
++        headers = auth(stranger)
++        results = {
++            "get": client.get(f"/api/v1/resumes/{resume_id}", headers=headers).status_code,
++            "file": client.get(f"/api/v1/resumes/{resume_id}/file", headers=headers).status_code,
++            "delete": client.delete(f"/api/v1/resumes/{resume_id}", headers=headers).status_code,
++            "reparse": client.post(
++                f"/api/v1/resumes/{resume_id}/reparse", headers=headers
++            ).status_code,
++        }
++        listing = client.get("/api/v1/resumes", headers=headers).json()
++        invalid = client.get("/api/v1/resumes/not-a-uuid", headers=headers).status_code
++    assert results == {"get": 404, "file": 404, "delete": 404, "reparse": 404}
++    assert listing == {"items": [], "nextCursor": None}
++    assert invalid == 422
++    assert len(fetch_all(pg["admin"], "SELECT 1 FROM resumes")) == 1  # объект A не затронут
++    assert storage.deleted == []
++
++
++def test_list_resumes_keyset_pagination(app_client_factory: Any, pg: dict[str, str]) -> None:
++    with resume_app(app_client_factory) as (client, _storage):
++        user_id = seed_user(pg, "p@example.com")
++        ids = [
++            _upload(client, user_id, PDF.replace(b"Alex Engineer", f"Alex {i}".encode())).json()[
++                "id"
++            ]
++            for i in range(3)
++        ]
++        first = client.get("/api/v1/resumes?limit=2", headers=auth(user_id)).json()
++        second = client.get(
++            "/api/v1/resumes",
++            params={"limit": 2, "cursor": first["nextCursor"]},
++            headers=auth(user_id),
++        ).json()
++        bad = client.get("/api/v1/resumes", params={"cursor": "%%%"}, headers=auth(user_id))
++    assert [item["id"] for item in first["items"]] == ids[::-1][:2]  # новые первыми
++    assert first["nextCursor"]
++    assert [item["id"] for item in second["items"]] == ids[::-1][2:]
++    assert second["nextCursor"] is None
++    assert bad.status_code == 422
++
++
++def test_get_resume_file_presign_for_owner(app_client_factory: Any, pg: dict[str, str]) -> None:
++    with resume_app(app_client_factory) as (client, storage):
++        user_id = seed_user(pg, "f@example.com")
++        resume_id = _upload(client, user_id).json()["id"]
++        response = client.get(f"/api/v1/resumes/{resume_id}/file", headers=auth(user_id))
++    assert response.status_code == 200, response.text
++    body = response.json()
++    assert set(body) == {"downloadUrl", "expiresIn", "filename", "contentType"}
++    assert body["expiresIn"] == 900  # ≤ 900 (SECURITY §4)
++    assert storage.presigned == [(f"users/{user_id}/resumes/{resume_id}/cv.pdf", 900)]
++
++
++def test_delete_resume_removes_object_and_keeps_confirmed_facts(
++    app_client_factory: Any, pg: dict[str, str]
++) -> None:
++    """Q-8: confirmed-факты переживают удаление (resume_id → NULL), draft — каскад."""
++    with resume_app(app_client_factory) as (client, storage):
++        user_id = seed_user(pg, "del@example.com")
++        resume_id = uuid.UUID(_upload(client, user_id).json()["id"])
++        base = _fact_base(pg, user_id, resume_id)
++        confirmed = seed_fact(
++            pg,
++            **base,
++            fact_type="skill",
++            payload={"skill": "Python"},
++            source="user_input",
++            status="confirmed",
++            verified=True,
++        )
++        draft = seed_fact(
++            pg, **base, fact_type="skill", payload={"skill": "Rust"}, source="user_input"
++        )
++        response = client.delete(f"/api/v1/resumes/{resume_id}", headers=auth(user_id))
++    assert response.status_code == 204
++    assert fetch_all(pg["admin"], "SELECT 1 FROM resumes") == []
++    assert storage.objects == {}
++    assert storage.deleted == [f"users/{user_id}/resumes/{resume_id}/cv.pdf"]
++    facts = {
++        row["id"]: row["resume_id"]
++        for row in fetch_all(pg["admin"], "SELECT id, resume_id FROM profile_facts")
++    }
++    assert facts == {confirmed: None}
++    assert draft not in facts
++    audit = fetch_all(pg["admin"], "SELECT context FROM audit_events WHERE action='resume.deleted'")
++    assert audit == [{"context": {"factsKept": 1}}]
++
++
++def test_reparse_conflict_while_parsing(app_client_factory: Any, pg: dict[str, str]) -> None:
++    with resume_app(app_client_factory) as (client, _storage):
++        user_id = seed_user(pg, "c@example.com")
++        resume_id = _upload(client, user_id).json()["id"]
++        run_write(pg["admin"], "UPDATE resumes SET status='parsing'")
++        response = client.post(f"/api/v1/resumes/{resume_id}/reparse", headers=auth(user_id))
++    assert response.status_code == 409
++    assert response.json()["error"]["code"] == "conflict"
++    assert response.json()["error"]["details"] == {"status": "parsing"}
++
++
++def test_reparse_recovers_from_storage_corruption(
++    app_client_factory: Any, pg: dict[str, str]
++) -> None:
++    """Файл в S3 повреждён → failed + parseError; после восстановления reparse → parsed."""
++    with resume_app(app_client_factory) as (client, storage):
++        user_id = seed_user(pg, "r@example.com")
++        resume_id = _upload(client, user_id).json()["id"]
++        key = f"users/{user_id}/resumes/{resume_id}/cv.pdf"
++        original = storage.objects[key]
++        storage.objects[key] = (b"%PDF-1.4 broken", "application/pdf")
++        first = client.post(f"/api/v1/resumes/{resume_id}/reparse", headers=auth(user_id))
++        failed = client.get(f"/api/v1/resumes/{resume_id}", headers=auth(user_id)).json()
++        storage.objects[key] = original
++        second = client.post(f"/api/v1/resumes/{resume_id}/reparse", headers=auth(user_id))
++        recovered = client.get(f"/api/v1/resumes/{resume_id}", headers=auth(user_id)).json()
++    assert first.status_code == 202
++    assert second.status_code == 202
++    assert failed["status"] == "failed"
++    assert failed["parseError"]["code"] in {"parse_corrupted", "parse_notext"}
++    assert failed["parseError"]["retried"] is False
++    assert recovered["status"] == "parsed"
++    assert recovered["parseError"] is None
++
++
++def test_resume_detail_contains_facts_summary(app_client_factory: Any, pg: dict[str, str]) -> None:
++    with resume_app(app_client_factory) as (client, _storage):
++        user_id = seed_user(pg, "fs@example.com")
++        resume_id = uuid.UUID(_upload(client, user_id).json()["id"])
++        base = _fact_base(pg, user_id, resume_id)
++        for skill in ("Python", "FastAPI"):
++            seed_fact(pg, **base, fact_type="skill", payload={"skill": skill}, source="user_input")
++        seed_fact(
++            pg,
++            **base,
++            fact_type="experience",
++            payload={"company": "Acme", "title": "Dev"},
++            source="user_input",
++            status="confirmed",
++            verified=True,
++        )
++        detail = client.get(f"/api/v1/resumes/{resume_id}", headers=auth(user_id)).json()
++    assert detail["factsSummary"] == {
++        "total": 3,
++        "draft": 2,
++        "confirmed": 1,
++        "rejected": 0,
++        "byType": {"skill": 2, "experience": 1},
++    }
+diff --git a/backend/tests/unit/test_parser.py b/backend/tests/unit/test_parser.py
+new file mode 100644
+index 0000000..5e8e49c
+--- /dev/null
++++ b/backend/tests/unit/test_parser.py
+@@ -0,0 +1,222 @@
++"""S2.3a unit: парсер резюме — форматы, лимиты архива, XXE/traversal, subprocess-изоляция.
++
++Фикстуры генерируются кодом (tests/helpers/files.py): бинарников в git нет.
++Subprocess-тесты используют точки инъекции runner.run_worker (command/preexec_fn).
++"""
++
++import io
++import resource
++import sys
++import tempfile
++import zipfile
++from pathlib import Path
++
++import pytest
++
++from app.modules.resume_intelligence.parser import runner
++from app.modules.resume_intelligence.parser.errors import ParseFailure
++from app.modules.resume_intelligence.parser.sections import (
++    detect_language,
++    normalize_document_text,
++    split_sections,
++)
++from app.modules.resume_intelligence.parser.worker import parse_document
++from tests.helpers.files import make_docx, make_encrypted_pdf, make_pdf, make_zip
++
++PDF_LINES = [
++    "Alex Engineer",
++    "Experience",
++    "Senior Python Developer at Acme Corp (2021 - 2024)",
++    "Built FastAPI services with PostgreSQL and Redis",
++    "Skills",
++    "Python, FastAPI, Docker",
++]
++_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
++_MINIMAL_DOCX_XML = (
++    f'<w:document xmlns:w="{_W_NS}"><w:body>'
++    "<w:p><w:r><w:t>skills python fastapi docker postgres</w:t></w:r></w:p>"
++    "</w:body></w:document>"
++)
++
++
++def test_pdf_text_and_sections() -> None:
++    report = parse_document(make_pdf(PDF_LINES))
++    assert report["ok"] is True and report["language"] == "en" and report["pages"] == 1
++    assert [s["name"] for s in report["sections"]] == ["header", "experience", "skills"]
++    assert "Senior Python Developer at Acme Corp (2021 - 2024)" in report["text"]
++
++
++def test_docx_russian() -> None:
++    data = make_docx(
++        [
++            ("Иван Иванов", "Title"),
++            ("Опыт работы", "Heading1"),
++            ("Senior Frontend Developer @ Ромашка, март 2022 — настоящее время", None),
++            ("Навыки", "Heading1"),
++            ("TypeScript, React", None),
++        ]
++    )
++    report = parse_document(data)
++    assert report["language"] == "ru"
++    assert [s["name"] for s in report["sections"]] == ["header", "experience", "skills"]
++
++
++def test_encrypted_pdf() -> None:
++    with pytest.raises(ParseFailure) as exc:
++        parse_document(make_encrypted_pdf(PDF_LINES))
++    assert exc.value.code == "parse_encrypted"
++
++
++def test_pdf_without_text() -> None:
++    """Скан/картинка без текстового слоя — вежливая ошибка (OCR вне Stage 2)."""
++    with pytest.raises(ParseFailure) as exc:
++        parse_document(make_pdf([]))
++    assert exc.value.code == "parse_notext"
++
++
++def test_unsupported_type() -> None:
++    with pytest.raises(ParseFailure) as exc:
++        parse_document(b"just text, not a document")
++    assert exc.value.code == "parse_unsupported_type"
++
++
++def test_xxe_docx_is_forbidden() -> None:
++    """XXE: DTD/external entity в document.xml не резолвится — ошибка parse_xml_forbidden."""
++    with zipfile.ZipFile(io.BytesIO(make_docx([("hello", None)]))) as archive:
++        document_xml = archive.read("word/document.xml")
++    evil = document_xml.replace(
++        b"<w:document",
++        b'<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><w:document',
++        1,
++    )
++    data = make_zip({"[Content_Types].xml": b"<Types/>", "word/document.xml": evil})
++    with pytest.raises(ParseFailure) as exc:
++        parse_document(data)
++    assert exc.value.code == "parse_xml_forbidden"
++
++
++def test_zip_traversal_entry_is_rejected() -> None:
++    data = make_zip({"[Content_Types].xml": b"<Types/>", "../word/document.xml": b"<w:document/>"})
++    with pytest.raises(ParseFailure) as exc:
++        parse_document(data)
++    assert exc.value.code == "parse_zip_unsafe"
++
++
++def test_zip_bomb_high_compression_ratio_is_rejected() -> None:
++    data = make_zip(
++        {
++            "[Content_Types].xml": b"<Types/>",
++            "word/document.xml": _MINIMAL_DOCX_XML.encode(),
++            "word/media/bomb.bin": b"\0" * (4 * 1024 * 1024),
++        }
++    )
++    with pytest.raises(ParseFailure) as exc:
++        parse_document(data)
++    assert exc.value.code == "decompression_limit"
++
++
++def test_too_many_zip_entries_is_rejected() -> None:
++    entries = {f"word/f{i}.xml": b"<x/>" for i in range(10_001)}
++    entries["word/document.xml"] = b"<w:document/>"
++    with pytest.raises(ParseFailure) as exc:
++        parse_document(make_zip(entries, compression=zipfile.ZIP_STORED))
++    assert exc.value.code == "decompression_limit"
++
++
++def test_sections_and_language_heuristics() -> None:
++    assert detect_language("Опыт работы 5 лет, разработчик Python") == "ru"
++    assert detect_language("Built services with Python and Redis for 5 years") == "en"
++    assert detect_language("Python FastAPI Docker") == "en"
++    text = normalize_document_text("A\u00a0B\r\n\x00C\n\nD")
++    assert text == "A B\nC\nD"
++    sections = split_sections(
++        "Experience with Python for more than ten years in production teams\n"
++        "Experience\nx\nEMPLOYMENT\ny"
++    )
++    # длинная строка — не заголовок; Experience+EMPLOYMENT — одна секция
++    assert [s["name"] for s in sections] == ["header", "experience"]
++
++
++async def test_runner_parses_pdf_via_subprocess() -> None:
++    result = await runner.parse_resume_bytes(make_pdf(PDF_LINES))
++    assert result.language == "en"
++    assert [section.name for section in result.sections] == ["header", "experience", "skills"]
++
++
++async def test_worker_environment_is_allowlisted(monkeypatch: pytest.MonkeyPatch) -> None:
++    """SECURITY §6.1: subprocess не наследует секреты — проверяет сам worker (отчёт)."""
++    monkeypatch.setenv("CP_JWT_SECRET", "top-secret-value")
++    report = await runner.run_worker(make_pdf(PDF_LINES))
++    keys = set(report["environment_keys"])
++    assert keys - set(runner.ENV_ALLOWLIST_KEYS) <= {
++        "__CF_USER_TEXT_ENCODING",
++        "__PYVENV_LAUNCHER__",
++    }
++    assert runner.unexpected_env_keys(report) == []
++    assert "CP_JWT_SECRET" not in keys
++
++
++async def test_timeout_kills_worker() -> None:
++    with pytest.raises(ParseFailure) as exc:
++        await runner.run_worker(
++            b"",
++            command=[sys.executable, "-c", "import time; time.sleep(30)"],
++            timeout_seconds=1.0,
++        )
++    assert exc.value.code == "parser_timeout"
++
++
++async def test_worker_crash_is_reported() -> None:
++    with pytest.raises(ParseFailure) as exc:
++        await runner.run_worker(b"", command=[sys.executable, "-c", "raise SystemExit(3)"])
++    assert exc.value.code == "parser_crashed" and "exit=3" in exc.value.detail
++
++
++async def test_unreadable_report_is_reported() -> None:
++    with pytest.raises(ParseFailure) as exc:
++        await runner.run_worker(b"", command=[sys.executable, "-c", "pass"])
++    assert exc.value.code == "parser_output_invalid"
++
++
++def _cpu_limit() -> None:
++    resource.setrlimit(resource.RLIMIT_CPU, (1, 2))
++
++
++async def test_cpu_limit_terminates_busy_worker() -> None:
++    """rlimit CPU: жрущий CPU worker убит (SIGXCPU = -24), родитель жив."""
++    with pytest.raises(ParseFailure) as exc:
++        await runner.run_worker(
++            b"",
++            command=[sys.executable, "-c", "while True: pass"],
++            timeout_seconds=30.0,
++            preexec_fn=_cpu_limit,
++        )
++    assert exc.value.code == "parser_crashed" and "exit=-24" in exc.value.detail
++
++
++@pytest.mark.skipif(sys.platform == "darwin", reason="RLIMIT_AS не enforced на macOS")
++async def test_memory_limit_terminates_hungry_worker() -> None:
++    """rlimit AS (Linux/CI): жрущий память worker падает, родитель жив (STAGE_2_PLAN §14)."""
++
++    def _memory_limit() -> None:
++        limit = 256 * 1024 * 1024
++        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
++
++    with pytest.raises(ParseFailure) as exc:
++        await runner.run_worker(
++            b"",
++            command=[
++                sys.executable,
++                "-c",
++                "blocks = [bytearray(1024 * 1024) for _ in range(600)]",
++            ],
++            timeout_seconds=30.0,
++            preexec_fn=_memory_limit,
++        )
++    assert exc.value.code == "parser_crashed"
++
++
++async def test_temp_dir_is_cleaned_up() -> None:
++    before = set(Path(tempfile.gettempdir()).glob("cp-parse-*"))
++    await runner.parse_resume_bytes(make_pdf(PDF_LINES))
++    assert set(Path(tempfile.gettempdir()).glob("cp-parse-*")) == before
+diff --git a/backend/tests/unit/test_parser_isolation.py b/backend/tests/unit/test_parser_isolation.py
+new file mode 100644
+index 0000000..6ad6f06
+--- /dev/null
++++ b/backend/tests/unit/test_parser_isolation.py
+@@ -0,0 +1,77 @@
++"""Изоляция парсера — машинная проверка (SECURITY §6.1, STAGE_2_PLAN §12 «Parser security»).
++
++1. Пакет parser/ импортирует только stdlib, pypdf, defusedxml и сам себя — значит в
++   изолированный процесс не попадает ничего из app.core/app.llm (секреты, БД, LLM).
++2. В parse-пути нет сетевого кода (закрепляется тестом, а не «обещанием»).
++3. worker (дочерний процесс) не умеет порождать процессы и ставить rlimits.
++"""
++
++import ast
++import sys
++from pathlib import Path
++
++PACKAGE_DIR = (
++    Path(__file__).resolve().parents[2] / "app" / "modules" / "resume_intelligence" / "parser"
++)
++_ALLOWED_THIRD_PARTY = {"pypdf", "defusedxml"}
++_PACKAGE_PREFIX = "app.modules.resume_intelligence.parser"
++_NETWORK_MODULES = {
++    "socket",
++    "ssl",
++    "http",
++    "urllib",
++    "requests",
++    "httpx",
++    "httpcore",
++    "aiohttp",
++    "aioboto3",
++    "boto3",
++    "botocore",
++    "redis",
++    "ftplib",
++    "smtplib",
++    "xmlrpc",
++    "telnetlib",
++}
++_PROCESS_MODULES = {"subprocess", "multiprocessing", "resource"}
++
++
++def _imports(path: Path) -> list[str]:
++    tree = ast.parse(path.read_text(encoding="utf-8"))
++    names: list[str] = []
++    for node in ast.walk(tree):
++        if isinstance(node, ast.Import):
++            names.extend(alias.name for alias in node.names)
++        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
++            names.append(node.module)
++    return names
++
++
++def _parser_sources() -> list[Path]:
++    return sorted(path for path in PACKAGE_DIR.glob("*.py") if path.name != "__init__.py")
++
++
++def test_parser_imports_only_stdlib_pypdf_defusedxml_and_itself() -> None:
++    sources = _parser_sources()
++    assert sources, "parser package is empty"
++    for path in sources:
++        for name in _imports(path):
++            root = name.partition(".")[0]
++            allowed = (
++                root in sys.stdlib_module_names
++                or root in _ALLOWED_THIRD_PARTY
++                or name.startswith(_PACKAGE_PREFIX)
++            )
++            assert allowed, f"{path.name} imports forbidden module {name!r}"
++
++
++def test_parser_has_no_network_code() -> None:
++    for path in _parser_sources():
++        for name in _imports(path):
++            assert name.partition(".")[0] not in _NETWORK_MODULES, f"{path.name}: {name}"
++
++
++def test_worker_cannot_spawn_processes_or_set_limits() -> None:
++    for module_name in ("worker.py", "sections.py", "contracts.py", "errors.py"):
++        for name in _imports(PACKAGE_DIR / module_name):
++            assert name.partition(".")[0] not in _PROCESS_MODULES, f"{module_name}: {name}"
+diff --git a/backend/tests/unit/test_upload_validation.py b/backend/tests/unit/test_upload_validation.py
+new file mode 100644
+index 0000000..e8414e1
+--- /dev/null
++++ b/backend/tests/unit/test_upload_validation.py
+@@ -0,0 +1,123 @@
++"""S2.3b unit: синхронная валидация загрузки (files.py) — SECURITY §6, §6.1."""
++
++import io
++from typing import Any
++
++import pytest
++
++from app.core.errors import ValidationError
++from app.modules.resume_intelligence.files import (
++    sanitize_filename,
++    validate_upload,
++)
++from app.modules.resume_intelligence.parser.contracts import DOCX_MIME, PDF_MIME
++from tests.helpers.files import make_docx, make_pdf, make_zip
++
++PDF = make_pdf(["Alex Engineer", "Skills", "Python, FastAPI, Docker"])
++DOCX = make_docx([("Alex Engineer", None), ("Skills", "Heading1"), ("Python", None)])
++_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
++_MINIMAL_DOCUMENT_XML = (
++    f'<w:document xmlns:w="{_W_NS}"><w:body>'
++    "<w:p><w:r><w:t>skills python fastapi</w:t></w:r></w:p></w:body></w:document>"
++)
++
++
++def _docx_with(entries: dict[str, bytes]) -> bytes:
++    payload = {
++        "[Content_Types].xml": b"<Types/>",
++        "word/document.xml": _MINIMAL_DOCUMENT_XML.encode(),
++    }
++    payload.update(entries)
++    return make_zip(payload)
++
++
++@pytest.mark.parametrize(
++    ("raw", "file_type", "expected"),
++    [
++        ("cv_ai_engineer.pdf", "pdf", "cv_ai_engineer.pdf"),
++        ("../../etc/passwd", "pdf", "passwd.pdf"),  # traversal → basename
++        ("C:\\Users\\me\\My CV (final).PDF", "pdf", "My_CV_final.pdf"),
++        ("", "pdf", "resume.pdf"),
++        (None, "pdf", "resume.pdf"),
++        ("résumé.docx", "docx", "r_sum.docx"),
++        ("x" * 300 + ".pdf", "pdf", "x" * 96 + ".pdf"),  # обрезка до 100 символов
++        ("notes.txt", "docx", "notes.docx"),  # расширение приводится к типу файла
++    ],
++)
++def test_sanitize_filename(raw: str | None, file_type: str, expected: str) -> None:
++    assert sanitize_filename(raw, file_type) == expected  # type: ignore[arg-type]
++
++
++def test_validate_upload_pdf_with_declared_mime() -> None:
++    upload = validate_upload(PDF, declared_mime=PDF_MIME, filename="cv.pdf")
++    assert (upload.file_type, upload.mime_type, upload.filename) == ("pdf", PDF_MIME, "cv.pdf")
++    assert len(upload.checksum) == 64  # sha256 hex
++
++
++@pytest.mark.parametrize("declared", [None, "", "application/octet-stream", "binary/octet-stream"])
++def test_validate_upload_generic_mime_falls_back_to_magic_bytes(declared: str | None) -> None:
++    """Клиент не обязан знать MIME: generic → тип определяется magic bytes."""
++    upload = validate_upload(PDF, declared_mime=declared, filename="a.pdf")
++    assert upload.file_type == "pdf"
++
++
++@pytest.mark.parametrize(
++    ("data", "declared"),
++    [
++        (PDF, DOCX_MIME),  # magic ≠ заявленному типу
++        (b"just text", PDF_MIME),  # неизвестный magic
++        (b"", PDF_MIME),
++        (PDF, "text/plain"),  # заявлен тип вне allowlist
++        (b"PK\x03\x04broken", DOCX_MIME),  # zip, который не открывается
++    ],
++)
++def test_validate_upload_rejects_mismatch(data: bytes, declared: str | None) -> None:
++    with pytest.raises(ValidationError) as exc:
++        validate_upload(data, declared_mime=declared, filename="x.pdf")
++    assert exc.value.code == "upload_type_mismatch"
++
++
++def test_validate_upload_docx_ok() -> None:
++    upload = validate_upload(DOCX, declared_mime=DOCX_MIME, filename="cv.docx")
++    assert (upload.file_type, upload.filename) == ("docx", "cv.docx")
++
++
++def test_validate_upload_zip_bomb_rejected_before_storage() -> None:
++    """SECURITY §6.1: высокая степень сжатия → 422 upload_decompression_limit (без распаковки)."""
++    data = _docx_with({"word/media/bomb.bin": b"\0" * (4 * 1024 * 1024)})
++    with pytest.raises(ValidationError) as exc:
++        validate_upload(data, declared_mime=DOCX_MIME, filename="bomb.docx")
++    assert exc.value.code == "upload_decompression_limit"
++
++
++def test_validate_upload_traversal_rejected() -> None:
++    data = _docx_with({"../word/evil.xml": b"<x/>"})
++    with pytest.raises(ValidationError) as exc:
++        validate_upload(data, declared_mime=DOCX_MIME, filename="evil.docx")
++    assert exc.value.code == "upload_zip_unsafe"
++
++
++class _FakeUpload:
++    """Утиновая замена UploadFile: только async read(size)."""
++
++    def __init__(self, data: bytes) -> None:
++        self._stream = io.BytesIO(data)
++
++    async def read(self, size: int = -1) -> bytes:
++        return self._stream.read(size)
++
++
++async def test_read_upload_with_cap_rejects_oversize() -> None:
++    from app.modules.resume_intelligence.files import read_upload_with_cap
++
++    with pytest.raises(ValidationError) as exc:
++        await read_upload_with_cap(_FakeUpload(b"x" * 1025), max_bytes=1024)  # type: ignore[arg-type]
++    assert exc.value.code == "upload_too_large"
++
++
++async def test_read_upload_with_cap_accepts_exact_limit() -> None:
++    from app.modules.resume_intelligence.files import read_upload_with_cap
++
++    data = b"x" * 4096
++    result: Any = await read_upload_with_cap(_FakeUpload(data), max_bytes=4096)
++    assert bytes(result) == data
+diff --git a/backend/uv.lock b/backend/uv.lock
+index 3c8fb7e..894605f 100644
+--- a/backend/uv.lock
++++ b/backend/uv.lock
+@@ -433,10 +433,13 @@ dependencies = [
+     { name = "alembic" },
+     { name = "argon2-cffi" },
+     { name = "asyncpg" },
++    { name = "defusedxml" },
+     { name = "email-validator" },
+     { name = "fastapi" },
+     { name = "pydantic-settings" },
+     { name = "pyjwt" },
++    { name = "pypdf" },
++    { name = "python-multipart" },
+     { name = "redis" },
+     { name = "sqlalchemy", extra = ["asyncio"] },
+     { name = "structlog" },
+@@ -462,10 +465,13 @@ requires-dist = [
+     { name = "alembic", specifier = ">=1.14,<2.0" },
+     { name = "argon2-cffi", specifier = ">=23.1,<25.0" },
+     { name = "asyncpg", specifier = ">=0.30,<1.0" },
++    { name = "defusedxml", specifier = ">=0.7.1,<1.0" },
+     { name = "email-validator", specifier = ">=2.2,<3.0" },
+     { name = "fastapi", specifier = ">=0.115,<1.0" },
+     { name = "pydantic-settings", specifier = ">=2.6,<3.0" },
+     { name = "pyjwt", specifier = ">=2.10,<3.0" },
++    { name = "pypdf", specifier = ">=4.0,<9.0" },
++    { name = "python-multipart", specifier = ">=0.0.20,<1.0" },
+     { name = "redis", specifier = ">=5.2,<7.0" },
+     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3.0" },
+     { name = "structlog", specifier = ">=24.4,<26.0" },
+@@ -839,6 +845,15 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/17/f6/f3064179ce394e3013e95d0c04b9c479893b0ae59cba2a3da35e82618065/coverage-7.18.0-py3-none-any.whl", hash = "sha256:b4f867fe47373534b6caed43cbe3882a0f14766aa272e448a1cfc78595538185", size = 222287, upload-time = "2026-11-29T20:36:42.892Z" },
+ ]
+ 
++[[package]]
++name = "defusedxml"
++version = "0.7.1"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/0f/d5/c66da9b79e5bdb124974bfe172b4daf3c984ebd9c2a06e2b8a4dc7331c72/defusedxml-0.7.1.tar.gz", hash = "sha256:1bb3032db185915b62d7c6209c5a8792be6a32ab2fedacc84e01b52c51aa3e69", size = 75520, upload-time = "2021-03-08T10:59:26.269Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/07/6c/aa3f2f849e01cb6a001cd8554a88d4c77c5c1a31c95bdf1cf9301e6d9ef4/defusedxml-0.7.1-py2.py3-none-any.whl", hash = "sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61", size = 25604, upload-time = "2021-03-08T10:59:24.45Z" },
++]
++
+ [[package]]
+ name = "dnspython"
+ version = "2.9.2"
+@@ -1943,6 +1958,15 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/50/ca/44de4e75f8aadc457f0634be3b542815078ded46dca30efb960edeecad6e/pyjwt-2.15.1-py3-none-any.whl", hash = "sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193", size = 33860, upload-time = "2026-09-28T18:40:41.429Z" },
+ ]
+ 
++[[package]]
++name = "pypdf"
++version = "7.2.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/89/7b/5dff016bef001c3556c5fdd7645ec80251b78bb496b049d2ab9ec497b087/pypdf-7.2.0.tar.gz", hash = "sha256:b2c637b6f0be3def1f762fd8be20118736bafdffc75badab80db003d7a9ed110", size = 7253070, upload-time = "2026-11-26T15:38:53.825Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/9d/b5/36b52010264f40f35fcd469f62586c0d88753c16682f2e156c42347f884b/pypdf-7.2.0-py3-none-any.whl", hash = "sha256:5edb9b033dd55cecead9303370e6854c1a3b979669bde1c46024cde0228405b1", size = 428449, upload-time = "2026-11-26T15:38:52.262Z" },
++]
++
+ [[package]]
+ name = "pytest"
+ version = "8.4.2"
+@@ -2007,6 +2031,15 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/60/d1/38f3a3405989a89ac18390803e70c6ad7c7760da4f9b83cbeca0c44a0c72/python_dotenv-1.2.4-py3-none-any.whl", hash = "sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc", size = 23266, upload-time = "2026-10-01T05:36:08.633Z" },
+ ]
+ 
++[[package]]
++name = "python-multipart"
++version = "0.0.34"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/7e/c0/c753d487a83d873f6946cee6cbc26cea3fe59a476ad0de99a14938a2fbd8/python_multipart-0.0.34.tar.gz", hash = "sha256:b998ae90ca6e1e363261ce2e0e230281b8af53867b757970abd69ee9edcd843a", size = 52456, upload-time = "2026-11-16T10:40:38.261Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/f5/0e/090c52b122d8ec5fa37942c1410fea9cf04ce98bca0c84dde7f0aa11594d/python_multipart-0.0.34-py3-none-any.whl", hash = "sha256:ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91", size = 32585, upload-time = "2026-11-16T10:40:37.119Z" },
++]
++
+ [[package]]
+ name = "pywin32"
+ version = "312"
