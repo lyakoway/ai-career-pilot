@@ -1,0 +1,206 @@
+skill_id,name,category,synonyms
+python,Python,language,py
+javascript,JavaScript,language,js
+typescript,TypeScript,language,ts
+go,Go,language,golang
+java,Java,language,
+kotlin,Kotlin,language,
+swift,Swift,language,
+scala,Scala,language,
+csharp,C#,language,c sharp
+cpp,C++,language,
+c_lang,C,language,
+r_lang,R,language,
+ruby,Ruby,language,
+php,PHP,language,
+elixir,Elixir,language,
+haskell,Haskell,language,
+lua,Lua,language,
+dart,Dart,language,
+bash,Bash,language,shell scripting
+pytorch,PyTorch,ml_ai,torch
+tensorflow,TensorFlow,ml_ai,tf
+keras,Keras,ml_ai,
+scikit_learn,scikit-learn,ml_ai,sklearn|scikit learn
+transformers,Transformers,ml_ai,huggingface transformers
+langchain,LangChain,ml_ai,lang chain
+llamaindex,LlamaIndex,ml_ai,llama index
+llama,Llama,ml_ai,
+openai_api,OpenAI API,ml_ai,openai api|openai
+anthropic_api,Anthropic API,ml_ai,anthropic api|anthropic
+llm_api,LLM APIs,ml_ai,llm apis|llm api
+prompt_engineering,Prompt Engineering,ml_ai,prompts
+rag,Retrieval-Augmented Generation,ml_ai,retrieval-augmented generation|retrieval augmented generation
+embeddings,Embeddings,ml_ai,embedding|vector embeddings
+fine_tuning,Fine-tuning,ml_ai,fine tuning|fine-tune
+rlhf,RLHF,ml_ai,reinforcement learning from human feedback
+diffusion,Diffusion Models,ml_ai,stable diffusion
+computer_vision,Computer Vision,ml_ai,
+nlp,Natural Language Processing,ml_ai,
+mlops,MLOps,ml_ai,
+mlflow,MLflow,ml_ai,
+weights_biases,Weights & Biases,ml_ai,wandb|weights and biases
+onnx,ONNX,ml_ai,
+cuda,CUDA,ml_ai,
+triton,Triton,ml_ai,triton inference server
+tensorrt,TensorRT,ml_ai,
+whisper,Whisper,ml_ai,openai whisper
+langgraph,LangGraph,ml_ai,lang graph
+machine_learning,Machine Learning,ml_ai,ml
+deep_learning,Deep Learning,ml_ai,
+generative_ai,Generative AI,ml_ai,gen ai|AI
+ollama,Ollama,ml_ai,
+vllm,vLLM,ml_ai,
+fastapi,FastAPI,backend,fast api
+django,Django,backend,
+flask,Flask,backend,
+starlette,Starlette,backend,
+litestar,Litestar,backend,
+pydantic,Pydantic,backend,
+sqlalchemy,SQLAlchemy,backend,
+sqlmodel,SQLModel,backend,
+celery,Celery,backend,
+asyncio,asyncio,backend,
+grpc,gRPC,backend,
+graphql,GraphQL,backend,
+rest_api,REST API,backend,rest api
+microservices,Microservices,backend,microservice
+kafka,Kafka,backend,apache kafka
+rabbitmq,RabbitMQ,backend,amqp
+nats,NATS,backend,
+oauth,OAuth,backend,oauth2|oauth 2.0
+jwt,JWT,backend,json web tokens
+websocket,WebSocket,backend,websockets
+nodejs,Node.js,backend,node.js|nodejs
+nestjs,NestJS,backend,nest.js
+express,Express.js,backend,expressjs
+spring_boot,Spring Boot,backend,spring boot
+aspnet,ASP.NET Core,backend,asp.net core|asp.net
+dotnet,.NET,backend,dotnet
+react,React,frontend,react.js|reactjs
+nextjs,Next.js,frontend,next.js
+redux,Redux,frontend,rtk|redux toolkit
+vue,Vue,frontend,vue.js|vuejs
+nuxt,Nuxt,frontend,nuxt.js
+svelte,Svelte,frontend,sveltekit|svelte kit
+angular,Angular,frontend,
+rxjs,RxJS,frontend,
+vite,Vite,frontend,
+webpack,Webpack,frontend,
+esbuild,esbuild,frontend,
+tailwindcss,Tailwind CSS,frontend,tailwind css|tailwind
+shadcn_ui,shadcn/ui,frontend,shadcn ui|shadcn
+material_ui,Material UI,frontend,material ui|mui
+ant_design,Ant Design,frontend,ant design|antd
+bootstrap_css,Bootstrap CSS,frontend,bootstrap css
+html,HTML,frontend,
+css,CSS,frontend,
+sass,Sass,frontend,scss
+storybook,Storybook,frontend,
+react_query,TanStack Query,frontend,tanstack query|react query
+zustand,Zustand,frontend,
+i18n,i18n,frontend,internationalization|i18next
+kubernetes,Kubernetes,infra,k8s
+docker,Docker,infra,docker compose|docker-compose|dockercompose
+terraform,Terraform,infra,
+ansible,Ansible,infra,
+helm,Helm,infra,
+prometheus,Prometheus,infra,
+grafana,Grafana,infra,
+nginx,Nginx,infra,
+envoy,Envoy Proxy,infra,envoy proxy
+istio,Istio,infra,
+argocd,ArgoCD,infra,argo cd
+gitlab_ci,GitLab CI,infra,gitlab ci|gitlab ci/cd
+github_actions,GitHub Actions,infra,gh actions
+ci_cd,CI/CD,infra,ci/cd|ci cd
+monitoring,Monitoring,infra,observability
+opentelemetry,OpenTelemetry,infra,otel
+linux,Linux,infra,
+consul,Consul,infra,hashicorp consul
+vault,Vault,infra,hashicorp vault
+traefik,Traefik,infra,
+pandas,pandas,data,
+numpy,NumPy,data,
+polars,Polars,data,
+dask,Dask,data,
+apache_spark,Apache Spark,data,spark|apache spark
+airflow,Airflow,data,apache airflow
+dbt,dbt,data,
+jupyter,Jupyter,data,jupyter notebook
+etl,ETL,data,elt
+data_modeling,Data Modeling,data,
+dvc,DVC,data,data version control
+great_expectations,Great Expectations,data,
+duckdb,DuckDB,data,
+powerbi,Power BI,data,power bi|powerbi
+tableau,Tableau,data,
+matplotlib,Matplotlib,data,
+plotly,Plotly,data,
+streamlit,Streamlit,data,
+gradio,Gradio,data,
+time_series,Time Series Analysis,data,time series|time series analysis
+data_engineering,Data Engineering,data,
+aws,AWS,cloud,amazon web services
+gcp,GCP,cloud,google cloud|google cloud platform
+azure,Azure,cloud,microsoft azure
+yandex_cloud,Yandex Cloud,cloud,yandex cloud
+s3,Amazon S3,cloud,s3|amazon s3
+lambda,AWS Lambda,cloud,aws lambda
+serverless,Serverless,cloud,
+cloudflare,Cloudflare,cloud,cloudflare workers
+vercel,Vercel,cloud,
+heroku,Heroku,cloud,
+ecs,Amazon ECS,cloud,aws ecs
+sqs,Amazon SQS,cloud,aws sqs
+postgresql,PostgreSQL,database,postgres|psql
+mysql,MySQL,database,
+sqlite,SQLite,database,
+mongodb,MongoDB,database,mongo
+redis,Redis,database,redis cache
+elasticsearch,Elasticsearch,database,elastic
+neo4j,Neo4j,database,
+pgvector,pgvector,database,pg vector
+qdrant,Qdrant,database,
+milvus,Milvus,database,
+weaviate,Weaviate,database,
+chroma,ChromaDB,database,chromadb
+faiss,FAISS,database,
+clickhouse,ClickHouse,database,
+snowflake,Snowflake,database,
+git,Git,tooling,
+github,GitHub,tooling,
+gitlab,GitLab,tooling,
+jira,Jira,tooling,
+confluence,Confluence,tooling,
+pre_commit,pre-commit,tooling,pre commit
+ruff,Ruff,tooling,
+mypy,MyPy,tooling,
+poetry,Poetry,tooling,python poetry
+uv,uv,tooling,uv package manager
+postman,Postman,tooling,
+curl,cURL,tooling,
+httpx,httpx,tooling,
+sentry,Sentry,tooling,
+swagger,Swagger,tooling,openapi
+markdown,Markdown,tooling,
+pytest,pytest,testing,
+unittest,unittest,testing,unit test
+playwright,Playwright,testing,
+selenium,Selenium,testing,
+cypress,Cypress,testing,
+vitest,Vitest,testing,
+jest,Jest,testing,
+k6,k6,testing,k6 load
+locust,Locust,testing,
+axe_core,axe-core,testing,a11y
+lighthouse,Lighthouse,testing,google lighthouse
+jmeter,Apache JMeter,testing,jmeter
+excel,Microsoft Excel,office,excel|ms excel
+google_sheets,Google Sheets,office,google sheets
+notion,Notion,office,
+slack,Slack,office,
+figma,Figma,office,
+powerpoint,Microsoft PowerPoint,office,powerpoint|ms powerpoint
+ms_word,Microsoft Word,office,ms word
+linear,Linear,office,
