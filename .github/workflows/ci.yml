@@ -5,9 +5,15 @@ on:
   push:
     branches: [main]
 
+# Устаревшие прогоны того же PR/ветки отменяются; зависший job не живёт дольше таймаута
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: backend
@@ -22,8 +28,28 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
 
+  audit:
+    # SECURITY §5: уязвимости зависимостей блокируют CI (D-9). Аудитируется ровно
+    # то, что зафиксировано в uv.lock (--no-deps: без повторного резолва).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: pip-audit on locked dependencies
+        run: |
+          uv export --frozen --no-emit-project --no-hashes --no-annotate -o requirements.lock.txt
+          uvx pip-audit --no-deps --progress-spinner off -r requirements.lock.txt
+
   tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Обязательные CP_* переменные: конфигурация fail-fast валидируется при старте приложения
     env:
       CP_APP_ENV: local
@@ -84,10 +110,12 @@ jobs:
       # shared runners (ci #11/#12/#17), не-Docker-Hub зеркала MinIO нет, а
       # dl.min.io отдаёт 410. Storage-integration тесты сами уходят в skip без
       # MinIO и проверяются локально на реальном MinIO 9010 (см. AGENTS.md).
-      - run: uv run pytest --cov=app --cov-report=term-missing
+      # Порог 85%: покрытие не должно тихо падать (базовая линия Stage 2 — 88%)
+      - run: uv run pytest --cov=app --cov-report=term-missing --cov-fail-under=85
 
   openapi:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       CP_APP_ENV: local
       CP_DATABASE_URL: postgresql+asyncpg://cp_app:cp_app@localhost:5432/careerpilot_ci
@@ -116,7 +144,10 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
-    needs: [quality, tests]
+    timeout-minutes: 15
+    needs: [quality, tests, audit]
     steps:
       - uses: actions/checkout@v5
+      - name: Compose file is valid (syntax + interpolation)
+        run: docker compose -f docker/docker-compose.yml config -q
       - run: docker build backend
