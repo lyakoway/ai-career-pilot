@@ -32,7 +32,10 @@ from app.core.ratelimit import RedisRateLimiter
 from app.core.readiness import RedisGateway, check_readiness
 from app.core.storage import Storage, build_storage
 from app.llm.client import LLMClient, build_llm_client
+from app.llm.providers.base import Provider
 from app.modules.identity.api.router import router as identity_router
+from app.modules.resume_intelligence.analyzer.heuristic import HeuristicProvider
+from app.modules.resume_intelligence.analyzer.pipeline import get_skills
 from app.modules.resume_intelligence.api.router import router as resumes_router
 from app.modules.resume_intelligence.pipeline import mark_interrupted_resumes_failed
 
@@ -108,6 +111,24 @@ def _register_exception_handlers(app: FastAPI) -> None:
         )
 
 
+def _module_providers(settings: Settings) -> dict[str, Provider]:
+    """Провайдеры, живущие в модулях: heuristic — rule-based, вызовов LLM нет (S2.4c).
+
+    Регистрируется только если роль extraction реально ссылается на него; иначе
+    реестр не загрязняется. app/llm модули не знает (X1 R2) — соединяет composition root.
+    """
+    uses_heuristic = any(
+        entry.strip().startswith("heuristic:")
+        for entry in settings.llm_roles__extraction.split(",")
+    )
+    if not uses_heuristic:
+        return {}
+    _logger.warning(
+        "llm_role_uses_rule_based_provider", role="extraction", provider=HeuristicProvider.name
+    )
+    return {HeuristicProvider.name: HeuristicProvider(catalog=get_skills())}
+
+
 def create_app(
     settings: Settings | None = None,
     db_engine: Any | None = None,
@@ -148,7 +169,9 @@ def create_app(
         # S2.3b: хранилище и LLM-клиент инжектируемы (тесты — FakeStorage, Mock-кассеты)
         app_instance.state.storage = storage if storage is not None else build_storage(app_settings)
         app_instance.state.llm_client = (
-            llm_client if llm_client is not None else build_llm_client(app_settings)
+            llm_client
+            if llm_client is not None
+            else build_llm_client(app_settings, extra_providers=_module_providers(app_settings))
         )
         if owned_engine is not None:
             # Watchdog (S2.4b, STAGE_2_PLAN §14): только когда приложение само владеет

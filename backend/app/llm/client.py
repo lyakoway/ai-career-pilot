@@ -6,6 +6,7 @@ LLMError (наследник ExternalServiceError, ARCHITECTURE §7.1) со сл
 """
 
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol
@@ -162,9 +163,15 @@ class LLMClient:
         raise LLMError(msg, attempts=attempts) from None
 
 
-def build_llm_client(settings: Settings) -> LLMClient:
-    """Фабрика клиента с реестром доступных провайдеров (S2.0: только mock)."""
-    providers: dict[str, Provider] = {
-        MockProvider.name: MockProvider(),
-    }
+def build_llm_client(
+    settings: Settings, *, extra_providers: Mapping[str, Provider] | None = None
+) -> LLMClient:
+    """Фабрика клиента; extra_providers — провайдеры модулей (heuristic, S2.4c).
+
+    app/llm остаётся независимым от модулей (X1 R2): своих провайдеров модули
+    регистрирует composition root (main.py).
+    """
+    providers: dict[str, Provider] = {MockProvider.name: MockProvider()}
+    if extra_providers:
+        providers.update(extra_providers)
     return LLMClient(settings, providers)
