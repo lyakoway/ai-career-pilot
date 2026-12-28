@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from app.core.config import Settings
 from app.core.errors import ExternalServiceError
 from app.llm.client import LLMClient, build_llm_client
+from app.llm.errors import LLMError
 from app.llm.providers.base import ProviderError, ProviderResponse, Usage
 from app.llm.providers.mock import MockProvider
 
@@ -157,3 +158,62 @@ async def test_missing_cassette_is_explicit_error() -> None:
         await client.complete(
             role="extraction", system=SYSTEM, user="unknown input", response_schema=_Answer
         )
+
+
+async def test_completion_has_latency_ms() -> None:
+    """F-11: latency_ms больше не отбрасывается — попадает в Completion."""
+    client = _client_with_cassette('{"answer": "42"}')
+    completion = await client.complete(
+        role="extraction", system=SYSTEM, user=USER, response_schema=_Answer
+    )
+    assert completion.latency_ms >= 0
+
+
+async def test_llm_error_carries_attempts() -> None:
+    """F-11: исчерпание цепочки даёт LLMError со следом всех попыток."""
+    failing = _FailingFirst()
+    settings = _settings(llm_roles__extraction=f"mock:{MODEL}")
+    client = LLMClient(settings, {"mock": failing})
+    with pytest.raises(LLMError, match="all providers failed") as exc_info:
+        await client.complete(role="extraction", system=SYSTEM, user=USER)
+    error = exc_info.value
+    assert error.last_provider == "mock"
+    assert error.last_model == MODEL
+    assert len(error.attempts) == 1
+    assert error.attempts[0].provider == "mock"
+    assert "injected provider failure" in error.attempts[0].error
+    assert isinstance(error, ExternalServiceError)  # контракт ARCHITECTURE §7.1 сохранён
+
+
+async def test_retry_sends_diagnostic() -> None:
+    """Retry при невалидном JSON уходит с diagnostic-сообщением об ошибке (AI_DESIGN §2)."""
+    seen_users: list[str] = []
+
+    class _Diagnostic(MockProvider):
+        name = "mock"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempt = 0
+
+        async def complete(
+            self, *, system: str, user: str, response_schema: type[BaseModel] | None, model: str
+        ) -> ProviderResponse:
+            self.attempt += 1
+            seen_users.append(user)
+            content = "{not json" if self.attempt == 1 else '{"answer": "ok"}'
+            return ProviderResponse(
+                content=content, usage=Usage(tokens_in=10, tokens_out=5), raw={}
+            )
+
+    settings = _settings(llm_roles__extraction=f"mock:{MODEL}")
+    client = LLMClient(settings, {"mock": _Diagnostic()})
+    completion = await client.complete(
+        role="extraction", system=SYSTEM, user=USER, response_schema=_Answer
+    )
+    assert completion.parsed is not None and completion.parsed.answer == "ok"  # type: ignore[attr-defined]
+    assert len(seen_users) == 2
+    assert seen_users[0] == USER
+    assert seen_users[1].startswith(USER)
+    assert "Your previous reply was invalid" in seen_users[1]
+    assert "Return ONLY valid JSON matching the schema" in seen_users[1]

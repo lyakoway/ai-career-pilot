@@ -63,9 +63,13 @@ def client() -> TestClient:
 
 @pytest.fixture
 def app_client_factory(pg: dict[str, str]) -> Iterator[Any]:
-    """Фабрика (TestClient, FakeStorage) на реальной PG (роль cp_app); overrides — настройки."""
+    """Фабрика (TestClient, FakeStorage) на реальной PG (роль cp_app); overrides — настройки.
 
-    def make(**overrides: Any) -> tuple[TestClient, FakeStorage]:
+    llm_client инжектируется явно (Mock-кассеты, S2.4b); None — клиент строится
+    по настройкам, как в проде.
+    """
+
+    def make(llm_client: Any | None = None, **overrides: Any) -> tuple[TestClient, FakeStorage]:
         engine = create_db_engine(pg["app"])
         storage = FakeStorage()
         app: FastAPI = create_app(
@@ -74,6 +78,7 @@ def app_client_factory(pg: dict[str, str]) -> Iterator[Any]:
             redis_client=FakeRedis(),
             rate_limiter=NoOpRateLimiter(),
             storage=storage,
+            llm_client=llm_client,
         )
         client = TestClient(app)
         client.state_engine = engine  # type: ignore[attr-defined]

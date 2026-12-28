@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from app.core.storage_errors import StorageUnavailableError
 from tests.conftest import _truncate, fetch_all, run_write
 from tests.helpers.auth import auth, seed_fact, seed_user
+from tests.helpers.cassettes import empty_cassette_client, multi_cassette_client
 from tests.helpers.files import make_docx, make_pdf, make_zip
 
 PDF = make_pdf(
@@ -59,10 +60,19 @@ def _clean(pg: dict[str, str]) -> Iterator[None]:
 
 
 @contextmanager
-def resume_app(make: Any) -> Iterator[tuple[TestClient, Any]]:
-    client, storage = make()
+def resume_app(make: Any, llm_client: Any = None) -> Iterator[tuple[TestClient, Any]]:
+    """llm_client обязателен для тестов, где пайплайн доходит до extraction (S2.4b)."""
+    client, storage = make(llm_client=llm_client)
     with client:
         yield client, storage
+
+
+def _pdf_client(pg: dict[str, str]) -> Any:
+    return empty_cassette_client(pg, PDF)
+
+
+def _docx_client(pg: dict[str, str]) -> Any:
+    return empty_cassette_client(pg, DOCX)
 
 
 def _upload(
@@ -105,7 +115,7 @@ def test_upload_requires_auth(app_client_factory: Any) -> None:
 
 
 def test_upload_pdf_runs_pipeline_and_persists(app_client_factory: Any, pg: dict[str, str]) -> None:
-    with resume_app(app_client_factory) as (client, storage):
+    with resume_app(app_client_factory, _pdf_client(pg)) as (client, storage):
         user_id = seed_user(pg, "a@example.com")
         response = _upload(client, user_id)
         assert response.status_code == 202, response.text
@@ -131,7 +141,7 @@ def test_upload_pdf_runs_pipeline_and_persists(app_client_factory: Any, pg: dict
 
 
 def test_upload_docx_russian(app_client_factory: Any, pg: dict[str, str]) -> None:
-    with resume_app(app_client_factory) as (client, _storage):
+    with resume_app(app_client_factory, _docx_client(pg)) as (client, _storage):
         user_id = seed_user(pg, "ru@example.com")
         response = _upload(client, user_id, DOCX, "resume.docx", DOCX_MIME)
         assert response.status_code == 202, response.text
@@ -163,7 +173,7 @@ def test_upload_too_large_rejected(app_client_factory: Any, pg: dict[str, str]) 
 
 def test_upload_duplicate_returns_existing(app_client_factory: Any, pg: dict[str, str]) -> None:
     """Checksum-дедуп: повтор того же файла → 200 с существующей записью (STAGE_2_PLAN §6)."""
-    with resume_app(app_client_factory) as (client, storage):
+    with resume_app(app_client_factory, _pdf_client(pg)) as (client, storage):
         user_id = seed_user(pg, "d@example.com")
         first = _upload(client, user_id)
         second = _upload(client, user_id, PDF, "renamed.pdf")  # имя не влияет на дедуп
@@ -206,7 +216,7 @@ def test_storage_failure_returns_503_and_nothing_persisted(
 
 def test_tenant_isolation_matrix(app_client_factory: Any, pg: dict[str, str]) -> None:
     """Чужой id → 404 на каждом эндпоинте (SECURITY §3: не раскрываем существование)."""
-    with resume_app(app_client_factory) as (client, storage):
+    with resume_app(app_client_factory, _pdf_client(pg)) as (client, storage):
         owner = seed_user(pg, "owner@example.com")
         stranger = seed_user(pg, "stranger@example.com")
         resume_id = _upload(client, owner).json()["id"]
@@ -229,7 +239,8 @@ def test_tenant_isolation_matrix(app_client_factory: Any, pg: dict[str, str]) ->
 
 
 def test_list_resumes_keyset_pagination(app_client_factory: Any, pg: dict[str, str]) -> None:
-    with resume_app(app_client_factory) as (client, _storage):
+    variants = [PDF] + [PDF.replace(b"Alex Engineer", f"Alex {i}".encode()) for i in range(1, 3)]
+    with resume_app(app_client_factory, multi_cassette_client(pg, variants)) as (client, _storage):
         user_id = seed_user(pg, "p@example.com")
         ids = [
             _upload(client, user_id, PDF.replace(b"Alex Engineer", f"Alex {i}".encode())).json()[
@@ -252,7 +263,7 @@ def test_list_resumes_keyset_pagination(app_client_factory: Any, pg: dict[str, s
 
 
 def test_get_resume_file_presign_for_owner(app_client_factory: Any, pg: dict[str, str]) -> None:
-    with resume_app(app_client_factory) as (client, storage):
+    with resume_app(app_client_factory, _pdf_client(pg)) as (client, storage):
         user_id = seed_user(pg, "f@example.com")
         resume_id = _upload(client, user_id).json()["id"]
         response = client.get(f"/api/v1/resumes/{resume_id}/file", headers=auth(user_id))
@@ -267,7 +278,7 @@ def test_delete_resume_removes_object_and_keeps_confirmed_facts(
     app_client_factory: Any, pg: dict[str, str]
 ) -> None:
     """Q-8: confirmed-факты переживают удаление (resume_id → NULL), draft — каскад."""
-    with resume_app(app_client_factory) as (client, storage):
+    with resume_app(app_client_factory, _pdf_client(pg)) as (client, storage):
         user_id = seed_user(pg, "del@example.com")
         resume_id = uuid.UUID(_upload(client, user_id).json()["id"])
         base = _fact_base(pg, user_id, resume_id)
@@ -299,7 +310,7 @@ def test_delete_resume_removes_object_and_keeps_confirmed_facts(
 
 
 def test_reparse_conflict_while_parsing(app_client_factory: Any, pg: dict[str, str]) -> None:
-    with resume_app(app_client_factory) as (client, _storage):
+    with resume_app(app_client_factory, _pdf_client(pg)) as (client, _storage):
         user_id = seed_user(pg, "c@example.com")
         resume_id = _upload(client, user_id).json()["id"]
         run_write(pg["admin"], "UPDATE resumes SET status='parsing'")
@@ -313,7 +324,7 @@ def test_reparse_recovers_from_storage_corruption(
     app_client_factory: Any, pg: dict[str, str]
 ) -> None:
     """Файл в S3 повреждён → failed + parseError; после восстановления reparse → parsed."""
-    with resume_app(app_client_factory) as (client, storage):
+    with resume_app(app_client_factory, _pdf_client(pg)) as (client, storage):
         user_id = seed_user(pg, "r@example.com")
         resume_id = _upload(client, user_id).json()["id"]
         key = f"users/{user_id}/resumes/{resume_id}/cv.pdf"
@@ -334,7 +345,7 @@ def test_reparse_recovers_from_storage_corruption(
 
 
 def test_resume_detail_contains_facts_summary(app_client_factory: Any, pg: dict[str, str]) -> None:
-    with resume_app(app_client_factory) as (client, _storage):
+    with resume_app(app_client_factory, _pdf_client(pg)) as (client, _storage):
         user_id = seed_user(pg, "fs@example.com")
         resume_id = uuid.UUID(_upload(client, user_id).json()["id"])
         base = _fact_base(pg, user_id, resume_id)

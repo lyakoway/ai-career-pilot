@@ -34,6 +34,7 @@ from app.core.storage import Storage, build_storage
 from app.llm.client import LLMClient, build_llm_client
 from app.modules.identity.api.router import router as identity_router
 from app.modules.resume_intelligence.api.router import router as resumes_router
+from app.modules.resume_intelligence.pipeline import mark_interrupted_resumes_failed
 
 OPENAPI_URL = "/api/openapi.json"
 
@@ -149,6 +150,17 @@ def create_app(
         app_instance.state.llm_client = (
             llm_client if llm_client is not None else build_llm_client(app_settings)
         )
+        if owned_engine is not None:
+            # Watchdog (S2.4b, STAGE_2_PLAN §14): только когда приложение само владеет
+            # engine (прод/локальный uvicorn); тесты инжектируют engine — не трогаем.
+            try:
+                interrupted = await mark_interrupted_resumes_failed(
+                    app_instance.state.session_factory
+                )
+                if interrupted:
+                    _logger.warning("resume_watchdog_marked_interrupted", count=interrupted)
+            except Exception as exc:  # watchdog не может уронить старт приложения
+                _logger.warning("resume_watchdog_failed", error=type(exc).__name__, exc_info=True)
         try:
             yield
         finally:

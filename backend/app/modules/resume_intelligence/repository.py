@@ -26,6 +26,7 @@ __all__ = [
     "list_resumes",
     "list_resumes_page",
     "set_status",
+    "supersede_drafts_of_resume",
     "supersede_fact",
     "update_fact",
 ]
@@ -145,6 +146,21 @@ async def count_draft_facts(session: AsyncSession, resume_id: uuid.UUID) -> int:
         .where(ProfileFact.resume_id == resume_id, ProfileFact.status == "draft")
     )
     return int(result.scalar_one())
+
+
+async def supersede_drafts_of_resume(
+    session: AsyncSession, *, resume_id: uuid.UUID
+) -> list[ProfileFact]:
+    """Все draft-факты резюме -> superseded (reparse, STAGE_2_PLAN §4.3); flush здесь."""
+    result = await session.execute(
+        select(ProfileFact).where(ProfileFact.resume_id == resume_id, ProfileFact.status == "draft")
+    )
+    rows = list(result.scalars().all())
+    for row in rows:
+        row.status = "superseded"
+    if rows:
+        await session.flush()
+    return rows
 
 
 # ---------- S2.3b: lifecycle API ----------

@@ -1,33 +1,42 @@
-"""Фоновый пайплайн резюме (STAGE_2_PLAN §4.3): parse в subprocess → статус + аудит.
+"""Фоновый пайплайн резюме (STAGE_2_PLAN §4.3): parse в subprocess → extraction → статусы.
 
 Правила:
 - запускается как background-задача ПОСЛЕ явного commit'а запроса (F-5 в docs/plan);
 - НИКОГДА не бросает исключений: любая ошибка → resume.failed + audit resume.failed;
-- транзакции короткие, разбор файла — вне транзакций; текст резюме не логируется (PII).
+- транзакции короткие, разбор файла и LLM — вне транзакций; текст резюме не логируется;
+- watchdog при старте приложения: застрявшие uploaded/parsing → failed (S2.4b, §14).
 """
 
 import asyncio
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from decimal import Decimal
 
 import structlog
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.storage import Storage
 from app.core.storage_errors import StorageError
+from app.llm.client import LLMClient
+from app.llm.invocations import record_invocation
+from app.llm.prompt_loader import EXTRACTION_PROMPT_NAME
 from app.modules.identity.api.audit import append_audit
 from app.modules.resume_intelligence import repository
+from app.modules.resume_intelligence.analyzer.persist import apply_extraction
+from app.modules.resume_intelligence.analyzer.pipeline import extract_facts
+from app.modules.resume_intelligence.models import Resume
 from app.modules.resume_intelligence.parser.errors import ParseFailure
 from app.modules.resume_intelligence.parser.runner import parse_resume_bytes
 
-__all__ = ["PipelineDeps", "run_resume_pipeline"]
+__all__ = ["PipelineDeps", "mark_interrupted_resumes_failed", "run_resume_pipeline"]
 
 _LOGGER = structlog.get_logger("resume.pipeline")
 # Глобальный предел параллельных parse (STAGE_2_PLAN §2.1 п.10)
 _SLOTS = asyncio.Semaphore(2)
 _STORAGE_ERROR_MESSAGE = "Resume file is unavailable in storage"
+_EXTRACTION_ERROR_STATUS = "error:external_service_error"
 
 
 @dataclass(frozen=True)
@@ -35,6 +44,7 @@ class PipelineDeps:
     session_factory: async_sessionmaker[AsyncSession]
     storage: Storage
     settings: Settings
+    llm: LLMClient
 
 
 async def run_resume_pipeline(
@@ -91,25 +101,60 @@ async def _run(deps: PipelineDeps, *, resume_id: uuid.UUID, user_id: uuid.UUID) 
         )
         return
 
+    extracted = await extract_facts(
+        deps.llm,
+        sections=[(section.name, section.text) for section in result.sections],
+        resume_id=resume_id,
+    )
+
     try:
         async with deps.session_factory() as session:
             resume = await repository.get_by_id(session, user_id=user_id, resume_id=resume_id)
             if resume is None or resume.status != "parsing":
                 return
-            await repository.set_status(
-                session,
-                resume,
-                "parsed",
-                parsed_at=datetime.now(UTC),
-                language=result.language,
-            )
-            await append_audit(
-                session,
-                user_id=user_id,
-                action="resume.parsed",
-                resource_type="resume",
-                resource_id=resume_id,
-                context={"pages": result.pages, "sections": len(result.sections)},
+            if extracted.llm_error is not None:
+                # Строка ai_invocations со следом ошибки (F-11) + failed в той же транзакции.
+                error = extracted.llm_error
+                await record_invocation(
+                    session,
+                    user_id=user_id,
+                    purpose="resume_parse",
+                    provider=error.last_provider or "unknown",
+                    model=error.last_model or "unknown",
+                    prompt_version=EXTRACTION_PROMPT_NAME,
+                    tokens_in=0,
+                    tokens_out=0,
+                    cost_usd=Decimal("0"),
+                    latency_ms=sum(attempt.latency_ms for attempt in error.attempts),
+                    status=_EXTRACTION_ERROR_STATUS,
+                )
+                await repository.set_status(
+                    session,
+                    resume,
+                    "failed",
+                    parse_error={
+                        "code": "extraction_failed",
+                        "message": "Fact extraction failed",
+                        "retried": False,
+                    },
+                )
+                await append_audit(
+                    session,
+                    user_id=user_id,
+                    action="resume.failed",
+                    resource_type="resume",
+                    resource_id=resume_id,
+                    context={"code": "extraction_failed"},
+                )
+                await session.commit()
+                _LOGGER.warning(
+                    "resume_extraction_failed",
+                    resume_id=str(resume_id),
+                    attempts=len(error.attempts),
+                )
+                return
+            stats = await apply_extraction(
+                session, resume=resume, result=extracted, language=result.language
             )
             await session.commit()
     except Exception as exc:  # БД недоступна — переводим в failed отдельной транзакцией
@@ -128,8 +173,37 @@ async def _run(deps: PipelineDeps, *, resume_id: uuid.UUID, user_id: uuid.UUID) 
         )
         return
     _LOGGER.info(
-        "resume_parsed", resume_id=str(resume_id), language=result.language, pages=result.pages
+        "resume_parsed",
+        resume_id=str(resume_id),
+        language=result.language,
+        pages=result.pages,
+        drafts=stats.drafts_created,
+        rejected=stats.rejected,
     )
+
+
+async def mark_interrupted_resumes_failed(session_factory: async_sessionmaker[AsyncSession]) -> int:
+    """Watchdog при старте (STAGE_2_PLAN §14): застрявшие uploaded/parsing → failed.
+
+    Приложение могло умереть в середине parse: статус без финала получил бы 409 на
+    reparse навсегда. Возвращает число переведённых резюме (для лога старта).
+    """
+    async with session_factory() as session:
+        result = await session.execute(
+            update(Resume)
+            .where(Resume.status.in_(("uploaded", "parsing")))
+            .values(
+                status="failed",
+                parse_error={
+                    "code": "interrupted",
+                    "message": "Parsing was interrupted by application restart",
+                    "retried": False,
+                },
+            )
+        )
+        await session.commit()
+        # rowcount есть только у CursorResult; типизация Result его не объявляет
+        return int(getattr(result, "rowcount", 0) or 0)
 
 
 async def _mark_failed(

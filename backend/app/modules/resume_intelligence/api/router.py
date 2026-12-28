@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.storage import Storage
+from app.llm.client import LLMClient
 from app.modules.resume_intelligence import pipeline, service
 from app.modules.resume_intelligence.api.deps import (
     AppSettings,
@@ -53,8 +54,9 @@ def _request_id(request: Request) -> str | None:
 def _pipeline_deps(request: Request, storage: Storage) -> pipeline.PipelineDeps:
     session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     settings: Settings = request.app.state.settings
+    llm: LLMClient = request.app.state.llm_client
     return pipeline.PipelineDeps(
-        session_factory=session_factory, storage=storage, settings=settings
+        session_factory=session_factory, storage=storage, settings=settings, llm=llm
     )
 
 

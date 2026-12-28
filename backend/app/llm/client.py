@@ -2,7 +2,7 @@
 
 Контракт AI_DESIGN §2 (complete без embed — Q-7, Stage 4). Retry×1 при
 невалидном JSON/schema с diagnostic-сообщением; исчерпание цепочки →
-ExternalServiceError (ARCHITECTURE §7.1: TransientExternalError).
+LLMError (наследник ExternalServiceError, ARCHITECTURE §7.1) со следом попыток.
 """
 
 import time
@@ -13,7 +13,7 @@ from typing import Protocol
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings
-from app.core.errors import ExternalServiceError
+from app.llm.errors import LLMAttempt, LLMError
 from app.llm.masking import MaskingPolicy
 from app.llm.providers.base import Provider, ProviderError, Usage
 from app.llm.providers.mock import MockProvider, mock_cost_usd
@@ -33,6 +33,11 @@ class Completion:
     model: str
     fallbacks: list[str] = field(default_factory=list)
     trace_id: str | None = None
+    latency_ms: int = 0
+
+
+def _latency_ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)
 
 
 def _parse_schema(content: str, schema: type[BaseModel]) -> BaseModel:
@@ -94,16 +99,29 @@ class LLMClient:
         chain = self._role_chains[role]
         _ = masking  # используется в S2.6 (Langfuse-обёртка); контракт зафиксирован
         errors: list[str] = []
+        attempts: list[LLMAttempt] = []
         attempted: list[str] = []
         for provider_name, model in chain:
             provider = self._providers[provider_name]
-            for attempt in (1, 2):  # retry×1 только на невалидный JSON/schema
+            prompt_user = user
+            for attempt_number in (1, 2):  # retry×1 только на невалидный JSON/schema
                 started = time.perf_counter()
                 try:
                     response = await provider.complete(
-                        system=system, user=user, response_schema=response_schema, model=model
+                        system=system,
+                        user=prompt_user,
+                        response_schema=response_schema,
+                        model=model,
                     )
                 except ProviderError as exc:
+                    attempts.append(
+                        LLMAttempt(
+                            provider=provider_name,
+                            model=model,
+                            latency_ms=_latency_ms(started),
+                            error=str(exc),
+                        )
+                    )
                     errors.append(f"{provider_name}: {exc}")
                     break  # сбой провайдера → следующий в цепочке
                 parsed: BaseModel | None = None
@@ -111,12 +129,24 @@ class LLMClient:
                     try:
                         parsed = _parse_schema(response.content, response_schema)
                     except (ValueError, ValidationError) as exc:
-                        errors.append(f"{provider_name}: attempt{attempt}: {exc}")
-                        if attempt == 1:
-                            continue  # retry с diagnostic уже в ошибке
+                        attempts.append(
+                            LLMAttempt(
+                                provider=provider_name,
+                                model=model,
+                                latency_ms=_latency_ms(started),
+                                error=f"invalid response: {exc}",
+                            )
+                        )
+                        errors.append(f"{provider_name}: attempt{attempt_number}: {exc}")
+                        if attempt_number == 1:
+                            # diagnostic-retry (AI_DESIGN §2): вторая попытка знает свою ошибку
+                            prompt_user = (
+                                f"{user}\n\nYour previous reply was invalid: {exc}. "
+                                "Return ONLY valid JSON matching the schema."
+                            )
+                            continue
                         break  # второй провал → следующий провайдер
-                latency_ms = int((time.perf_counter() - started) * 1000)
-                _ = latency_ms  # в ai_invocations пишет вызывающий (S2.4)
+                latency_ms = _latency_ms(started)
                 attempted.append(provider_name)
                 return Completion(
                     content=response.content,
@@ -126,9 +156,10 @@ class LLMClient:
                     provider=provider_name,
                     model=model,
                     fallbacks=attempted[1:],
+                    latency_ms=latency_ms,
                 )
         msg = f"all providers failed for role {role!r}: {'; '.join(errors)}"
-        raise ExternalServiceError(msg) from None
+        raise LLMError(msg, attempts=attempts) from None
 
 
 def build_llm_client(settings: Settings) -> LLMClient:
