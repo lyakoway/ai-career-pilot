@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.resume_intelligence.models import ProfileFact, Resume
@@ -23,6 +23,7 @@ __all__ = [
     "get_by_id",
     "get_fact_by_id",
     "list_facts",
+    "list_facts_page",
     "list_resumes",
     "list_resumes_page",
     "set_status",
@@ -108,6 +109,28 @@ async def list_facts(
     if status is not None:
         statement = statement.where(ProfileFact.status == status)
     statement = statement.order_by(ProfileFact.created_at)
+    result = await session.execute(statement)
+    return list(result.scalars().all())
+
+
+async def list_facts_page(
+    session: AsyncSession,
+    *,
+    profile_id: uuid.UUID,
+    fact_type: str | None = None,
+    status: str | None = None,
+    after: tuple[datetime, uuid.UUID] | None = None,
+    limit: int,
+) -> list[ProfileFact]:
+    """Keyset-страница фактов профиля (created_at, id ASC) — новые последними (S2.5a)."""
+    statement = select(ProfileFact).where(ProfileFact.career_profile_id == profile_id)
+    if fact_type is not None:
+        statement = statement.where(ProfileFact.fact_type == fact_type)
+    if status is not None:
+        statement = statement.where(ProfileFact.status == status)
+    if after is not None:
+        statement = statement.where(tuple_(ProfileFact.created_at, ProfileFact.id) > after)
+    statement = statement.order_by(ProfileFact.created_at, ProfileFact.id).limit(limit)
     result = await session.execute(statement)
     return list(result.scalars().all())
 

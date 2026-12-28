@@ -119,8 +119,9 @@ async def get_resume(session: AsyncSession, *, user_id: uuid.UUID, resume_id: uu
     return resume
 
 
-def encode_cursor(resume: Resume) -> str:
-    payload = json.dumps({"at": resume.created_at.isoformat(), "id": str(resume.id)})
+def encode_cursor(created_at: datetime, record_id: uuid.UUID) -> str:
+    """Opaque-курсор keyset-пагинации (created_at, id) — общий для resumes и facts."""
+    payload = json.dumps({"at": created_at.isoformat(), "id": str(record_id)})
     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
 
 
@@ -149,7 +150,9 @@ async def list_resumes(
         session, user_id=user_id, limit=limit + 1, before=before
     )
     has_more = len(rows) > limit
-    next_cursor = encode_cursor(rows[limit - 1]) if has_more else None
+    next_cursor = (
+        encode_cursor(rows[limit - 1].created_at, rows[limit - 1].id) if has_more else None
+    )
     return rows[:limit], next_cursor
 
 

@@ -36,6 +36,7 @@ from app.llm.providers.base import Provider
 from app.modules.identity.api.router import router as identity_router
 from app.modules.resume_intelligence.analyzer.heuristic import HeuristicProvider
 from app.modules.resume_intelligence.analyzer.pipeline import get_skills
+from app.modules.resume_intelligence.api.facts_router import router as facts_router
 from app.modules.resume_intelligence.api.router import router as resumes_router
 from app.modules.resume_intelligence.pipeline import mark_interrupted_resumes_failed
 
@@ -209,6 +210,7 @@ def create_app(
     _register_exception_handlers(app)
     app.include_router(identity_router)
     app.include_router(resumes_router)
+    app.include_router(facts_router)
 
     @app.get("/health", tags=["system"])
     def health() -> dict[str, str]:

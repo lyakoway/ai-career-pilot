@@ -14,6 +14,7 @@ from app.modules.career_profile.models import CareerProfile
 
 __all__ = [
     "activate",
+    "bump_version",
     "create",
     "delete",
     "ensure_default",
@@ -79,6 +80,15 @@ async def update_fields(
     await session.flush()
     await session.refresh(profile)
     return profile
+
+
+async def bump_version(session: AsyncSession, *, profile_id: uuid.UUID) -> None:
+    """Инкремент version без изменения полей (изменения набора confirmed-фактов, S2.5a)."""
+    await session.execute(
+        update(CareerProfile)
+        .where(CareerProfile.id == profile_id)
+        .values(version=CareerProfile.version + 1)
+    )
 
 
 async def activate(session: AsyncSession, *, user_id: uuid.UUID, profile_id: uuid.UUID) -> None:
