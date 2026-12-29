@@ -29,12 +29,14 @@ from app.modules.resume_intelligence.models import Resume
 
 __all__ = [
     "build_facts_summary",
+    "count_profile_dependencies",
     "decode_cursor",
     "delete_object_best_effort",
     "delete_resume",
     "encode_cursor",
     "get_resume",
     "get_resume_file",
+    "list_resume_file_keys",
     "list_resumes",
     "request_reparse",
     "upload_resume",
@@ -117,6 +119,19 @@ async def get_resume(session: AsyncSession, *, user_id: uuid.UUID, resume_id: uu
     if resume is None:
         raise NotFoundError
     return resume
+
+
+async def count_profile_dependencies(
+    session: AsyncSession, *, profile_id: uuid.UUID
+) -> dict[str, int]:
+    """(резюме, факты) профиля — публичный API для guard'а удаления профиля (S2.5b, D-7)."""
+    resumes, facts = await repository.count_profile_dependencies(session, profile_id=profile_id)
+    return {"resumes": resumes, "facts": facts}
+
+
+async def list_resume_file_keys(session: AsyncSession, *, profile_id: uuid.UUID) -> list[str]:
+    """file_key всех резюме профиля — публичный API для удаления объектов (S2.5b, D-7)."""
+    return await repository.list_resume_file_keys(session, profile_id=profile_id)
 
 
 def encode_cursor(created_at: datetime, record_id: uuid.UUID) -> str:

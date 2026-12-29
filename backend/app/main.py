@@ -33,6 +33,7 @@ from app.core.readiness import RedisGateway, check_readiness
 from app.core.storage import Storage, build_storage
 from app.llm.client import LLMClient, build_llm_client
 from app.llm.providers.base import Provider
+from app.modules.career_profile.api.router import router as career_profiles_router
 from app.modules.identity.api.router import router as identity_router
 from app.modules.resume_intelligence.analyzer.heuristic import HeuristicProvider
 from app.modules.resume_intelligence.analyzer.pipeline import get_skills
@@ -209,6 +210,7 @@ def create_app(
 
     _register_exception_handlers(app)
     app.include_router(identity_router)
+    app.include_router(career_profiles_router)
     app.include_router(resumes_router)
     app.include_router(facts_router)
 

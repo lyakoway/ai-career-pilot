@@ -57,6 +57,7 @@ class FakeStorage:
         self.objects: dict[str, tuple[bytes, str]] = {}
         self.presigned: list[tuple[str, int]] = []
         self.deleted: list[str] = []
+        self.deleted_prefixes: list[str] = []
         self.fail_put: Exception | None = None
 
     async def put_object(self, key: str, data: bytes, content_type: str) -> None:
@@ -80,6 +81,7 @@ class FakeStorage:
         self.deleted.append(key)
 
     async def delete_prefix(self, prefix: str) -> int:
+        self.deleted_prefixes.append(prefix)
         keys = [key for key in self.objects if key.startswith(prefix)]
         for key in keys:
             del self.objects[key]

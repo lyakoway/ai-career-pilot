@@ -15,6 +15,7 @@ from app.modules.resume_intelligence.models import ProfileFact, Resume
 
 __all__ = [
     "claim_reparse",
+    "count_profile_dependencies",
     "create_fact",
     "create_resume",
     "delete_resume",
@@ -24,6 +25,7 @@ __all__ = [
     "get_fact_by_id",
     "list_facts",
     "list_facts_page",
+    "list_resume_file_keys",
     "list_resumes",
     "list_resumes_page",
     "set_status",
@@ -169,6 +171,29 @@ async def count_draft_facts(session: AsyncSession, resume_id: uuid.UUID) -> int:
         .where(ProfileFact.resume_id == resume_id, ProfileFact.status == "draft")
     )
     return int(result.scalar_one())
+
+
+async def count_profile_dependencies(
+    session: AsyncSession, *, profile_id: uuid.UUID
+) -> tuple[int, int]:
+    """(резюме, факты) профиля — для guard'а удаления (D-7, S2.5b)."""
+    resumes = await session.execute(
+        select(func.count()).select_from(Resume).where(Resume.career_profile_id == profile_id)
+    )
+    facts = await session.execute(
+        select(func.count())
+        .select_from(ProfileFact)
+        .where(ProfileFact.career_profile_id == profile_id)
+    )
+    return int(resumes.scalar_one()), int(facts.scalar_one())
+
+
+async def list_resume_file_keys(session: AsyncSession, *, profile_id: uuid.UUID) -> list[str]:
+    """file_key всех резюме профиля — S3-удаление после commit (D-7, F-5)."""
+    result = await session.execute(
+        select(Resume.file_key).where(Resume.career_profile_id == profile_id)
+    )
+    return [str(key) for key in result.scalars().all()]
 
 
 async def supersede_drafts_of_resume(
