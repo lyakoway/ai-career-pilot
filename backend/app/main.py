@@ -33,6 +33,7 @@ from app.core.readiness import RedisGateway, check_readiness
 from app.core.storage import Storage, build_storage
 from app.llm.client import LLMClient, build_llm_client
 from app.llm.providers.base import Provider
+from app.llm.tracing import SafeTracer, Tracer, build_tracer
 from app.modules.career_profile.api.router import router as career_profiles_router
 from app.modules.identity.api.router import router as identity_router
 from app.modules.resume_intelligence.analyzer.heuristic import HeuristicProvider
@@ -138,6 +139,7 @@ def create_app(
     rate_limiter: Any | None = None,
     storage: Storage | None = None,
     llm_client: LLMClient | None = None,
+    tracer: Tracer | None = None,
 ) -> FastAPI:
     """Собрать приложение; зависимости инжектируемы для тестов."""
     app_settings = settings or get_settings()
@@ -170,10 +172,17 @@ def create_app(
         )
         # S2.3b: хранилище и LLM-клиент инжектируемы (тесты — FakeStorage, Mock-кассеты)
         app_instance.state.storage = storage if storage is not None else build_storage(app_settings)
+        app_instance.state.tracer = (
+            tracer if tracer is not None else SafeTracer(build_tracer(app_settings))
+        )
         app_instance.state.llm_client = (
             llm_client
             if llm_client is not None
-            else build_llm_client(app_settings, extra_providers=_module_providers(app_settings))
+            else build_llm_client(
+                app_settings,
+                extra_providers=_module_providers(app_settings),
+                tracer=app_instance.state.tracer,
+            )
         )
         if owned_engine is not None:
             # Watchdog (S2.4b, STAGE_2_PLAN §14): только когда приложение само владеет
@@ -189,6 +198,10 @@ def create_app(
         try:
             yield
         finally:
+            try:
+                await app_instance.state.tracer.shutdown()
+            except Exception as exc:  # fail-open: shutdown не роняет приложение
+                _logger.warning("tracer_shutdown_failed", error=type(exc).__name__)
             if owned_redis is not None:
                 await owned_redis.aclose()
             if owned_engine is not None:

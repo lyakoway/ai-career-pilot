@@ -69,7 +69,9 @@ def app_client_factory(pg: dict[str, str]) -> Iterator[Any]:
     по настройкам, как в проде.
     """
 
-    def make(llm_client: Any | None = None, **overrides: Any) -> tuple[TestClient, FakeStorage]:
+    def make(
+        llm_client: Any | None = None, tracer: Any | None = None, **overrides: Any
+    ) -> tuple[TestClient, FakeStorage]:
         engine = create_db_engine(pg["app"])
         storage = FakeStorage()
         app: FastAPI = create_app(
@@ -79,6 +81,7 @@ def app_client_factory(pg: dict[str, str]) -> Iterator[Any]:
             rate_limiter=NoOpRateLimiter(),
             storage=storage,
             llm_client=llm_client,
+            tracer=tracer,
         )
         client = TestClient(app)
         client.state_engine = engine  # type: ignore[attr-defined]

@@ -11,6 +11,7 @@ import asyncio
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 import structlog
 from sqlalchemy import update
@@ -22,6 +23,7 @@ from app.core.storage_errors import StorageError
 from app.llm.client import LLMClient
 from app.llm.invocations import record_invocation
 from app.llm.prompt_loader import EXTRACTION_PROMPT_NAME
+from app.llm.tracing import Tracer
 from app.modules.identity.api.audit import append_audit
 from app.modules.resume_intelligence import repository
 from app.modules.resume_intelligence.analyzer.persist import apply_extraction
@@ -45,6 +47,7 @@ class PipelineDeps:
     storage: Storage
     settings: Settings
     llm: LLMClient
+    tracer: Tracer | None = None
 
 
 async def run_resume_pipeline(
@@ -71,115 +74,143 @@ async def run_resume_pipeline(
 
 
 async def _run(deps: PipelineDeps, *, resume_id: uuid.UUID, user_id: uuid.UUID) -> None:
-    async with deps.session_factory() as session:
-        resume = await repository.get_by_id(session, user_id=user_id, resume_id=resume_id)
-        if resume is None or resume.status != "parsing":
-            _LOGGER.warning(
-                "resume_pipeline_precondition_failed",
-                resume_id=str(resume_id),
-                status=None if resume is None else resume.status,
-            )
-            return
-        file_key = resume.file_key
-
-    try:
-        data = await deps.storage.get_object(file_key)
-        result = await parse_resume_bytes(data)
-    except ParseFailure as exc:
-        await _mark_failed(
-            deps, resume_id=resume_id, user_id=user_id, code=exc.code, message=exc.message
+    trace_id: str | None = None
+    trace_status = "failed"
+    trace_context: dict[str, Any] = {"resume_id": str(resume_id)}
+    if deps.tracer is not None:
+        trace_id = await deps.tracer.start_trace(
+            name="resume.parse",
+            session_id=f"resume-{resume_id}",
+            metadata={"resume_id": str(resume_id)},
         )
-        return
-    except StorageError:
-        _LOGGER.warning("resume_pipeline_storage_error", resume_id=str(resume_id))
-        await _mark_failed(
-            deps,
-            resume_id=resume_id,
-            user_id=user_id,
-            code="storage_error",
-            message=_STORAGE_ERROR_MESSAGE,
-        )
-        return
-
-    extracted = await extract_facts(
-        deps.llm,
-        sections=[(section.name, section.text) for section in result.sections],
-        resume_id=resume_id,
-    )
-
     try:
         async with deps.session_factory() as session:
             resume = await repository.get_by_id(session, user_id=user_id, resume_id=resume_id)
             if resume is None or resume.status != "parsing":
+                _LOGGER.warning(
+                    "resume_pipeline_precondition_failed",
+                    resume_id=str(resume_id),
+                    status=None if resume is None else resume.status,
+                )
+                trace_status = "skipped"
                 return
-            if extracted.llm_error is not None:
-                # Строка ai_invocations со следом ошибки (F-11) + failed в той же транзакции.
-                error = extracted.llm_error
-                await record_invocation(
-                    session,
-                    user_id=user_id,
-                    purpose="resume_parse",
-                    provider=error.last_provider or "unknown",
-                    model=error.last_model or "unknown",
-                    prompt_version=EXTRACTION_PROMPT_NAME,
-                    tokens_in=0,
-                    tokens_out=0,
-                    cost_usd=Decimal("0"),
-                    latency_ms=sum(attempt.latency_ms for attempt in error.attempts),
-                    status=_EXTRACTION_ERROR_STATUS,
-                )
-                await repository.set_status(
-                    session,
-                    resume,
-                    "failed",
-                    parse_error={
-                        "code": "extraction_failed",
-                        "message": "Fact extraction failed",
-                        "retried": False,
-                    },
-                )
-                await append_audit(
-                    session,
-                    user_id=user_id,
-                    action="resume.failed",
-                    resource_type="resume",
-                    resource_id=resume_id,
-                    context={"code": "extraction_failed"},
+            file_key = resume.file_key
+
+        try:
+            data = await deps.storage.get_object(file_key)
+            result = await parse_resume_bytes(data)
+        except ParseFailure as exc:
+            trace_status = "failed"
+            trace_context["code"] = exc.code
+            await _mark_failed(
+                deps, resume_id=resume_id, user_id=user_id, code=exc.code, message=exc.message
+            )
+            return
+        except StorageError:
+            _LOGGER.warning("resume_pipeline_storage_error", resume_id=str(resume_id))
+            trace_status = "failed"
+            trace_context["code"] = "storage_error"
+            await _mark_failed(
+                deps,
+                resume_id=resume_id,
+                user_id=user_id,
+                code="storage_error",
+                message=_STORAGE_ERROR_MESSAGE,
+            )
+            return
+
+        extracted = await extract_facts(
+            deps.llm,
+            sections=[(section.name, section.text) for section in result.sections],
+            resume_id=resume_id,
+            trace_id=trace_id,
+        )
+
+        try:
+            async with deps.session_factory() as session:
+                resume = await repository.get_by_id(session, user_id=user_id, resume_id=resume_id)
+                if resume is None or resume.status != "parsing":
+                    trace_status = "skipped"
+                    return
+                if extracted.llm_error is not None:
+                    # Строка ai_invocations со следом ошибки (F-11) + failed в той же транзакции.
+                    error = extracted.llm_error
+                    await record_invocation(
+                        session,
+                        user_id=user_id,
+                        purpose="resume_parse",
+                        provider=error.last_provider or "unknown",
+                        model=error.last_model or "unknown",
+                        prompt_version=EXTRACTION_PROMPT_NAME,
+                        tokens_in=0,
+                        tokens_out=0,
+                        cost_usd=Decimal("0"),
+                        latency_ms=sum(attempt.latency_ms for attempt in error.attempts),
+                        status=_EXTRACTION_ERROR_STATUS,
+                    )
+                    await repository.set_status(
+                        session,
+                        resume,
+                        "failed",
+                        parse_error={
+                            "code": "extraction_failed",
+                            "message": "Fact extraction failed",
+                            "retried": False,
+                        },
+                    )
+                    await append_audit(
+                        session,
+                        user_id=user_id,
+                        action="resume.failed",
+                        resource_type="resume",
+                        resource_id=resume_id,
+                        context={"code": "extraction_failed"},
+                    )
+                    await session.commit()
+                    trace_status = "failed"
+                    trace_context["code"] = "extraction_failed"
+                    _LOGGER.warning(
+                        "resume_extraction_failed",
+                        resume_id=str(resume_id),
+                        attempts=len(error.attempts),
+                    )
+                    return
+                stats = await apply_extraction(
+                    session, resume=resume, result=extracted, language=result.language
                 )
                 await session.commit()
-                _LOGGER.warning(
-                    "resume_extraction_failed",
-                    resume_id=str(resume_id),
-                    attempts=len(error.attempts),
-                )
-                return
-            stats = await apply_extraction(
-                session, resume=resume, result=extracted, language=result.language
+        except Exception as exc:  # БД недоступна — переводим в failed отдельной транзакцией
+            _LOGGER.error(
+                "resume_pipeline_commit_error",
+                resume_id=str(resume_id),
+                error=type(exc).__name__,
+                exc_info=True,
             )
-            await session.commit()
-    except Exception as exc:  # БД недоступна — переводим в failed отдельной транзакцией
-        _LOGGER.error(
-            "resume_pipeline_commit_error",
+            trace_status = "failed"
+            trace_context["code"] = "internal_error"
+            await _mark_failed(
+                deps,
+                resume_id=resume_id,
+                user_id=user_id,
+                code="internal_error",
+                message="Parsing failed",
+            )
+            return
+        trace_status = "parsed"
+        trace_context.update({"drafts": stats.drafts_created, "rejected": stats.rejected})
+        _LOGGER.info(
+            "resume_parsed",
             resume_id=str(resume_id),
-            error=type(exc).__name__,
-            exc_info=True,
+            language=result.language,
+            pages=result.pages,
+            drafts=stats.drafts_created,
+            rejected=stats.rejected,
         )
-        await _mark_failed(
-            deps,
-            resume_id=resume_id,
-            user_id=user_id,
-            code="internal_error",
-            message="Parsing failed",
-        )
-        return
-    _LOGGER.info(
-        "resume_parsed",
-        resume_id=str(resume_id),
-        language=result.language,
-        pages=result.pages,
-        drafts=stats.drafts_created,
-        rejected=stats.rejected,
-    )
+    finally:
+        if deps.tracer is not None and trace_id is not None:
+            await deps.tracer.end_trace(
+                trace_id=trace_id, metadata={**trace_context, "status": trace_status}
+            )
 
 
 async def mark_interrupted_resumes_failed(session_factory: async_sessionmaker[AsyncSession]) -> int:

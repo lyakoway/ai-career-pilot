@@ -92,8 +92,11 @@ async def extract_facts(
     sections: Sequence[tuple[str, str]],
     resume_id: uuid.UUID,
     catalog: SkillCatalog | None = None,
+    trace_id: str | None = None,
 ) -> ExtractedResult:
-    """Чанки -> LLM (вызов на чанк) -> bind_evidence -> gate -> payload -> merge внутри пачки."""
+    """Чанки -> LLM (вызов на чанк) -> bind_evidence -> gate -> payload -> merge.
+
+    trace_id — родительский трейс resume.parse (S2.6); пробрасывается в LLM-вызовы."""
     if catalog is None:
         catalog = get_skills()
     prompt = load_prompt(EXTRACTION_PROMPT_NAME)
@@ -114,6 +117,8 @@ async def extract_facts(
                 system=prompt.system,
                 user=user_prompt,
                 response_schema=FactsExtraction,
+                prompt_version=prompt.name,
+                trace_id=trace_id,
             )
         except LLMError as exc:
             llm_error = exc  # факты до сбоя отбрасываются (частичный результат не пишется)

@@ -60,6 +60,11 @@ class Settings(BaseSettings):
     llm_roles__extraction: str = "mock:mock-extractor-v1"
     llm_debug_content: bool = False
 
+    # --- Langfuse (S2.6, ADR-011): пара ключей → трейсинг on; пусто → NullTracer ---
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    langfuse_host: str = "https://cloud.langfuse.com"
+
     # --- S3/MinIO (Stage 2; SECURITY §4: приватный bucket, SSE, presign TTL <= 900) ---
     storage_endpoint: str = "http://localhost:9000"
     storage_access_key: str = "minioadmin"
@@ -119,6 +124,9 @@ class Settings(BaseSettings):
         self._validate_llm_roles()
         if self.storage_presign_ttl > 900:
             msg = "CP_STORAGE_PRESIGN_TTL must be <= 900 seconds (SECURITY §4)"
+            raise ValueError(msg)
+        if bool(self.langfuse_public_key) != bool(self.langfuse_secret_key):
+            msg = "CP_LANGFUSE_PUBLIC_KEY and CP_LANGFUSE_SECRET_KEY must be set together"
             raise ValueError(msg)
         if self.is_production:
             if not self.cookie_secure:

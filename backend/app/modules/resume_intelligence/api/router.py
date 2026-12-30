@@ -55,8 +55,9 @@ def _pipeline_deps(request: Request, storage: Storage) -> pipeline.PipelineDeps:
     session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     settings: Settings = request.app.state.settings
     llm: LLMClient = request.app.state.llm_client
+    tracer = request.app.state.tracer
     return pipeline.PipelineDeps(
-        session_factory=session_factory, storage=storage, settings=settings, llm=llm
+        session_factory=session_factory, storage=storage, settings=settings, llm=llm, tracer=tracer
     )
 
 
