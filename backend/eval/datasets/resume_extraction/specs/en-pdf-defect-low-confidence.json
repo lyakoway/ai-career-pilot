@@ -1,0 +1,84 @@
+{
+  "id": "en-pdf-defect-low-confidence",
+  "format": "pdf",
+  "locale": "en",
+  "paragraphs": [
+    [
+      "Alex Developer",
+      null
+    ],
+    [
+      "Skills",
+      null
+    ],
+    [
+      "Python, Go, Bash",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Python"
+      },
+      "quote": "Python, Go, Bash",
+      "skill_id": "python"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Go"
+      },
+      "quote": "Python, Go, Bash",
+      "skill_id": "go"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Bash"
+      },
+      "quote": "Python, Go, Bash",
+      "skill_id": "bash"
+    }
+  ],
+  "model_answer_by_section": {
+    "skills": [
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Python, Go, Bash",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Go"
+        },
+        "quote": "Python, Go, Bash",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Bash"
+        },
+        "quote": "Python, Go, Bash",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Python, Go, Bash",
+        "confidence": 0.3
+      }
+    ]
+  },
+  "defects": [
+    "low_confidence"
+  ]
+}

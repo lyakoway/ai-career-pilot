@@ -1,0 +1,95 @@
+{
+  "id": "en-pdf-defect-no-quote",
+  "format": "pdf",
+  "locale": "en",
+  "paragraphs": [
+    [
+      "Experience",
+      null
+    ],
+    [
+      "DevOps Engineer at Ops Corp (2019 - 2023)",
+      null
+    ],
+    [
+      "Skills",
+      null
+    ],
+    [
+      "Python, FastAPI",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "experience",
+      "payload": {
+        "company": "Ops Corp",
+        "title": "DevOps Engineer",
+        "start": "2019-01",
+        "end": "2023-01"
+      },
+      "quote": "DevOps Engineer at Ops Corp (2019 - 2023)"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Python"
+      },
+      "quote": "Python, FastAPI",
+      "skill_id": "python"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "FastAPI"
+      },
+      "quote": "Python, FastAPI",
+      "skill_id": "fastapi"
+    }
+  ],
+  "model_answer_by_section": {
+    "experience": [
+      {
+        "type": "experience",
+        "payload": {
+          "company": "Ops Corp",
+          "title": "DevOps Engineer",
+          "start": "2019-01",
+          "end": "2023-01"
+        },
+        "quote": "DevOps Engineer at Ops Corp (2019 - 2023)",
+        "confidence": 0.85
+      }
+    ],
+    "skills": [
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Python, FastAPI",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "FastAPI"
+        },
+        "quote": "Python, FastAPI",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Terraform"
+        },
+        "quote": "Terraform applied everywhere automatically",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "defects": [
+    "no_quote"
+  ]
+}

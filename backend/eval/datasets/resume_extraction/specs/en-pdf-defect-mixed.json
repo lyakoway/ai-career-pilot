@@ -1,0 +1,118 @@
+{
+  "id": "en-pdf-defect-mixed",
+  "format": "pdf",
+  "locale": "en",
+  "paragraphs": [
+    [
+      "Alex Developer",
+      null
+    ],
+    [
+      "Skills",
+      null
+    ],
+    [
+      "Python, Docker, Redis, Bash",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Python"
+      },
+      "quote": "Python, Docker, Redis, Bash",
+      "skill_id": "python"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Docker"
+      },
+      "quote": "Python, Docker, Redis, Bash",
+      "skill_id": "docker"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Redis"
+      },
+      "quote": "Python, Docker, Redis, Bash",
+      "skill_id": "redis"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Bash"
+      },
+      "quote": "Python, Docker, Redis, Bash",
+      "skill_id": "bash"
+    }
+  ],
+  "model_answer_by_section": {
+    "skills": [
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Python, Docker, Redis, Bash",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Docker"
+        },
+        "quote": "Python, Docker, Redis, Bash",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Redis"
+        },
+        "quote": "Python, Docker, Redis, Bash",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Bash"
+        },
+        "quote": "Python, Docker, Redis, Bash",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Python, Docker, Redis, Bash",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Python, Docker, Redis, Bash",
+        "confidence": 0.3
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Redis"
+        },
+        "quote": "Redis cached everywhere",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "defects": [
+    "no_quote",
+    "low_confidence",
+    "duplicate"
+  ]
+}

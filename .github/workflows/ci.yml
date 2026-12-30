@@ -47,6 +47,20 @@ jobs:
           uv export --frozen --no-emit-project --no-hashes --no-annotate -o requirements.lock.txt
           uvx pip-audit --no-deps --progress-spinner off -r requirements.lock.txt
 
+  eval:
+    # S2.7a: extraction-eval на детерминированных кассетах — без сети и ключей.
+    # Регенерация фикстур + baseline gate (расхождение метрик = красный CI).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Extraction eval (fixtures + all baselines + gate)
+        run: make eval
+
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -145,7 +159,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [quality, tests, audit]
+    needs: [quality, tests, audit, eval]
     steps:
       - uses: actions/checkout@v5
       - name: Compose file is valid (syntax + interpolation)

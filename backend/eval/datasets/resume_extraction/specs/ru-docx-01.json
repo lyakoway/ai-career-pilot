@@ -1,0 +1,87 @@
+{
+  "id": "ru-docx-01",
+  "format": "docx",
+  "locale": "ru",
+  "paragraphs": [
+    [
+      "Иван Иванов",
+      "Title"
+    ],
+    [
+      "Опыт работы",
+      "Heading1"
+    ],
+    [
+      "Ведущий разработчик @ ООО «Ромашка», март 2022 — настоящее время",
+      null
+    ],
+    [
+      "Навыки",
+      "Heading1"
+    ],
+    [
+      "Стек: TypeScript, React",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "experience",
+      "payload": {
+        "company": "ООО «Ромашка»",
+        "title": "Ведущий разработчик",
+        "start": "2022-03",
+        "end": null
+      },
+      "quote": "Ведущий разработчик @ ООО «Ромашка», март 2022 — настоящее время"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "TypeScript"
+      },
+      "quote": "Стек: TypeScript, React",
+      "skill_id": "typescript"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "React"
+      },
+      "quote": "Стек: TypeScript, React",
+      "skill_id": "react"
+    }
+  ],
+  "model_answer_by_section": {
+    "experience": [
+      {
+        "type": "experience",
+        "payload": {
+          "company": "ООО Ромашка",
+          "title": "Ведущий разработчик",
+          "start": "2022-03"
+        },
+        "quote": "Ведущий разработчик @ ООО «Ромашка», март 2022 — настоящее время",
+        "confidence": 0.85
+      }
+    ],
+    "skills": [
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "TypeScript"
+        },
+        "quote": "Стек: TypeScript, React",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "React"
+        },
+        "quote": "Стек: TypeScript, React",
+        "confidence": 0.9
+      }
+    ]
+  }
+}

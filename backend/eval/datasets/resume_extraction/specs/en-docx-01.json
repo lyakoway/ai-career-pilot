@@ -1,0 +1,65 @@
+{
+  "id": "en-docx-01",
+  "format": "docx",
+  "locale": "en",
+  "paragraphs": [
+    [
+      "Experience",
+      "Heading1"
+    ],
+    [
+      "Backend Engineer at Beta LLC (2018 - 2020)",
+      null
+    ],
+    [
+      "Lead Engineer at Gamma Inc (2021 - present)",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "experience",
+      "payload": {
+        "company": "Beta LLC",
+        "title": "Backend Engineer",
+        "start": "2018-01",
+        "end": "2020-01"
+      },
+      "quote": "Backend Engineer at Beta LLC (2018 - 2020)"
+    },
+    {
+      "type": "experience",
+      "payload": {
+        "company": "Gamma Inc",
+        "title": "Lead Engineer",
+        "start": "2021-01"
+      },
+      "quote": "Lead Engineer at Gamma Inc (2021 - present)"
+    }
+  ],
+  "model_answer_by_section": {
+    "experience": [
+      {
+        "type": "experience",
+        "payload": {
+          "company": "Beta LLC",
+          "title": "Backend Engineer",
+          "start": "2018-01",
+          "end": "2020-01"
+        },
+        "quote": "Backend Engineer at Beta LLC (2018 - 2020)",
+        "confidence": 0.85
+      },
+      {
+        "type": "experience",
+        "payload": {
+          "company": "Gamma Inc",
+          "title": "Lead Engineer",
+          "start": "2021-01"
+        },
+        "quote": "Lead Engineer at Gamma Inc (2021 - present)",
+        "confidence": 0.85
+      }
+    ]
+  }
+}

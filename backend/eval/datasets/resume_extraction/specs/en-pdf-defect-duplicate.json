@@ -1,0 +1,68 @@
+{
+  "id": "en-pdf-defect-duplicate",
+  "format": "pdf",
+  "locale": "en",
+  "paragraphs": [
+    [
+      "Alex Developer",
+      null
+    ],
+    [
+      "Skills",
+      null
+    ],
+    [
+      "Python, asyncio, typing",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Python"
+      },
+      "quote": "Python, asyncio, typing",
+      "skill_id": "python"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "asyncio"
+      },
+      "quote": "Python, asyncio, typing",
+      "skill_id": "asyncio"
+    }
+  ],
+  "model_answer_by_section": {
+    "skills": [
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Python, asyncio, typing",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "asyncio"
+        },
+        "quote": "Python, asyncio, typing",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Python, asyncio, typing",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "defects": [
+    "duplicate"
+  ]
+}

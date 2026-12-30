@@ -1,0 +1,42 @@
+{
+  "id": "ru-docx-03",
+  "format": "docx",
+  "locale": "ru",
+  "paragraphs": [
+    [
+      "Опыт",
+      "Heading1"
+    ],
+    [
+      "Инженер, ОАО «Василёк» (март 2019 — август 2021)",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "experience",
+      "payload": {
+        "company": "ОАО «Василёк»",
+        "title": "Инженер",
+        "start": "2019-03",
+        "end": "2021-08"
+      },
+      "quote": "Инженер, ОАО «Василёк» (март 2019 — август 2021)"
+    }
+  ],
+  "model_answer_by_section": {
+    "experience": [
+      {
+        "type": "experience",
+        "payload": {
+          "company": "ОАО Василёк",
+          "title": "Инженер",
+          "start": "2019-03",
+          "end": "2021-08"
+        },
+        "quote": "Инженер, ОАО «Василёк» (март 2019 — август 2021)",
+        "confidence": 0.85
+      }
+    ]
+  }
+}

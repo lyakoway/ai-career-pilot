@@ -6,7 +6,7 @@ CP_MIGRATIONS_DATABASE_URL ?= postgresql+asyncpg://cp_migrations:cp_migrations@l
 # Тестовое окружение (AGENTS.md: PG 5434; MinIO 9010/9011). Внешнее значение env приоритетнее.
 export CP_TEST_DATABASE_URL ?= postgresql://postgres@127.0.0.1:5434/careerpilot_test
 
-.PHONY: help install lock lint fmt type test check up down ps logs bootstrap migrate migrate-down provision-owner openapi storage-bootstrap testenv-init testenv-up testenv-down testenv-status
+.PHONY: help install lock lint fmt type test check up down ps logs bootstrap migrate migrate-down provision-owner openapi storage-bootstrap testenv-init testenv-up testenv-down testenv-status eval
 
 help: ## Показать список целей
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -61,6 +61,9 @@ testenv-down: ## Остановить СВОИ тестовые PG + MinIO
 
 testenv-status: ## Статус тестовых сервисов
 	bash backend/scripts/dev_services.sh status
+
+eval: ## Extraction-eval: генерация фикстур + прогон всех режимов + baseline gate (детерминировано)
+	cd backend && uv run python -m eval.generate_fixtures && uv run python -m eval.run_extract_eval --check-baseline
 
 bootstrap: ## Накатить bootstrap.sql (роли cp_app/cp_migrations) на запущенный db
 	psql "$(DB_ADMIN_URL)" -f backend/docker/db/bootstrap.sql

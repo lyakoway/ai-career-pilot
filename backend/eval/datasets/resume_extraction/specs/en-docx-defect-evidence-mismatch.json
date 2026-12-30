@@ -1,0 +1,56 @@
+{
+  "id": "en-docx-defect-evidence-mismatch",
+  "format": "docx",
+  "locale": "en",
+  "paragraphs": [
+    [
+      "Experience",
+      "Heading1"
+    ],
+    [
+      "Led the platform team",
+      null
+    ],
+    [
+      "Skills",
+      "Heading1"
+    ],
+    [
+      "Terraform in production",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Terraform"
+      },
+      "quote": "Terraform in production",
+      "skill_id": "terraform"
+    }
+  ],
+  "model_answer_by_section": {
+    "skills": [
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Led the platform team",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Terraform"
+        },
+        "quote": "Terraform in production",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "defects": [
+    "evidence_mismatch"
+  ]
+}

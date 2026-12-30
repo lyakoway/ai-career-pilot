@@ -39,3 +39,4 @@ exports/
 backend/openapi.run*.json
 backend/.testpg/
 backend/.miniodata/
+backend/eval/report.json

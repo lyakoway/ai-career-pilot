@@ -1,0 +1,131 @@
+{
+  "id": "en-docx-02",
+  "format": "docx",
+  "locale": "en",
+  "paragraphs": [
+    [
+      "Education",
+      "Heading1"
+    ],
+    [
+      "BSc CS, State University (2012 - 2016)",
+      null
+    ],
+    [
+      "Experience",
+      "Heading1"
+    ],
+    [
+      "Python Developer at Delta Corp (2017-06 - 2019-09)",
+      null
+    ],
+    [
+      "Skills",
+      "Heading1"
+    ],
+    [
+      "Databases: PostgreSQL, Redis",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "education",
+      "payload": {
+        "institution": "State University",
+        "program": "BSc CS",
+        "start": "2012",
+        "end": "2016"
+      },
+      "quote": "BSc CS, State University (2012 - 2016)"
+    },
+    {
+      "type": "experience",
+      "payload": {
+        "company": "Delta Corp",
+        "title": "Python Developer",
+        "start": "2017-06",
+        "end": "2019-09"
+      },
+      "quote": "Python Developer at Delta Corp (2017-06 - 2019-09)"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "PostgreSQL"
+      },
+      "quote": "Databases: PostgreSQL, Redis",
+      "skill_id": "postgresql"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Python"
+      },
+      "quote": "Python Developer at Delta Corp (2017-06 - 2019-09)",
+      "skill_id": "python"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Redis"
+      },
+      "quote": "Databases: PostgreSQL, Redis",
+      "skill_id": "redis"
+    }
+  ],
+  "model_answer_by_section": {
+    "education": [
+      {
+        "type": "education",
+        "payload": {
+          "institution": "State University",
+          "program": "BSc CS",
+          "start": "2012",
+          "end": "2016"
+        },
+        "quote": "BSc CS, State University (2012 - 2016)",
+        "confidence": 0.8
+      }
+    ],
+    "experience": [
+      {
+        "type": "experience",
+        "payload": {
+          "company": "Delta Corp",
+          "title": "Python Developer",
+          "start": "2017-06",
+          "end": "2019-09"
+        },
+        "quote": "Python Developer at Delta Corp (2017-06 - 2019-09)",
+        "confidence": 0.85
+      }
+    ],
+    "skills": [
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "PostgreSQL"
+        },
+        "quote": "Databases: PostgreSQL, Redis",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Python Developer at Delta Corp (2017-06 - 2019-09)",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Redis"
+        },
+        "quote": "Databases: PostgreSQL, Redis",
+        "confidence": 0.9
+      }
+    ]
+  }
+}

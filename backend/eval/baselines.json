@@ -1,0 +1,40 @@
+{
+  "baselines": {
+    "cassette": {
+      "baseline": "mock-baseline/harness-only",
+      "metrics": {
+        "date_accuracy": 1.0,
+        "f1": 1.0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "recall_supported_types": 1.0,
+        "skill_normalization_accuracy": 1.0,
+        "unsupported_rate": 0.0
+      },
+      "rejections": {
+        "duplicate": 2,
+        "evidence_mismatch": 1,
+        "invalid_payload": 1,
+        "low_confidence": 2,
+        "no_quote": 2
+      }
+    },
+    "heuristic": {
+      "baseline": "heuristic-v1",
+      "metrics": {
+        "date_accuracy": 1.0,
+        "f1": 0.984127,
+        "precision": 1.0,
+        "recall": 0.96875,
+        "recall_supported_types": 1.0,
+        "skill_normalization_accuracy": 1.0,
+        "unsupported_rate": 0.0
+      },
+      "rejections": {
+        "duplicate": 1
+      }
+    }
+  },
+  "cases": 13,
+  "suite": "resume_extraction"
+}

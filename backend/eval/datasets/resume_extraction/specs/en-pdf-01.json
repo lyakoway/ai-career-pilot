@@ -1,0 +1,88 @@
+{
+  "id": "en-pdf-01",
+  "format": "pdf",
+  "locale": "en",
+  "paragraphs": [
+    [
+      "Alex Developer",
+      null
+    ],
+    [
+      "Experience",
+      null
+    ],
+    [
+      "Senior Python Developer at Acme Corp (2021-03 - 2024-06)",
+      null
+    ],
+    [
+      "Skills",
+      null
+    ],
+    [
+      "Skills: Python, FastAPI",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "experience",
+      "payload": {
+        "company": "Acme Corp",
+        "title": "Senior Python Developer",
+        "start": "2021-03",
+        "end": "2024-06"
+      },
+      "quote": "Senior Python Developer at Acme Corp (2021-03 - 2024-06)"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Python"
+      },
+      "quote": "Skills: Python, FastAPI",
+      "skill_id": "python"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "FastAPI"
+      },
+      "quote": "Skills: Python, FastAPI",
+      "skill_id": "fastapi"
+    }
+  ],
+  "model_answer_by_section": {
+    "experience": [
+      {
+        "type": "experience",
+        "payload": {
+          "company": "Acme Corp",
+          "title": "Senior Python Developer",
+          "start": "2021-03",
+          "end": "2024-06"
+        },
+        "quote": "Senior Python Developer at Acme Corp (2021-03 - 2024-06)",
+        "confidence": 0.85
+      }
+    ],
+    "skills": [
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Skills: Python, FastAPI",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "FastAPI"
+        },
+        "quote": "Skills: Python, FastAPI",
+        "confidence": 0.9
+      }
+    ]
+  }
+}

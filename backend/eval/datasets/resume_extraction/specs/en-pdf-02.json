@@ -1,0 +1,53 @@
+{
+  "id": "en-pdf-02",
+  "format": "pdf",
+  "locale": "en",
+  "paragraphs": [
+    [
+      "Jane Ops",
+      null
+    ],
+    [
+      "Infra: Docker and Kubernetes",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Docker"
+      },
+      "quote": "Infra: Docker and Kubernetes",
+      "skill_id": "docker"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Kubernetes"
+      },
+      "quote": "Infra: Docker and Kubernetes",
+      "skill_id": "kubernetes"
+    }
+  ],
+  "model_answer_by_section": {
+    "header": [
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Docker"
+        },
+        "quote": "Infra: Docker and Kubernetes",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Kubernetes"
+        },
+        "quote": "Infra: Docker and Kubernetes",
+        "confidence": 0.9
+      }
+    ]
+  }
+}

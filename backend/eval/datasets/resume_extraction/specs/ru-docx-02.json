@@ -1,0 +1,53 @@
+{
+  "id": "ru-docx-02",
+  "format": "docx",
+  "locale": "ru",
+  "paragraphs": [
+    [
+      "Пётр Петров",
+      "Title"
+    ],
+    [
+      "Языки и технологии: Python, Django",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Python"
+      },
+      "quote": "Языки и технологии: Python, Django",
+      "skill_id": "python"
+    },
+    {
+      "type": "skill",
+      "payload": {
+        "skill": "Django"
+      },
+      "quote": "Языки и технологии: Python, Django",
+      "skill_id": "django"
+    }
+  ],
+  "model_answer_by_section": {
+    "header": [
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Python"
+        },
+        "quote": "Языки и технологии: Python, Django",
+        "confidence": 0.9
+      },
+      {
+        "type": "skill",
+        "payload": {
+          "skill": "Django"
+        },
+        "quote": "Языки и технологии: Python, Django",
+        "confidence": 0.9
+      }
+    ]
+  }
+}

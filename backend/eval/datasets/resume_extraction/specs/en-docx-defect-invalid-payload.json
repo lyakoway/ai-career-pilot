@@ -1,0 +1,53 @@
+{
+  "id": "en-docx-defect-invalid-payload",
+  "format": "docx",
+  "locale": "en",
+  "paragraphs": [
+    [
+      "Experience",
+      "Heading1"
+    ],
+    [
+      "Engineer at Acme Corp (2018 - 2020)",
+      null
+    ]
+  ],
+  "gold": [
+    {
+      "type": "experience",
+      "payload": {
+        "company": "Acme Corp",
+        "title": "Engineer",
+        "start": "2018-01",
+        "end": "2020-01"
+      },
+      "quote": "Engineer at Acme Corp (2018 - 2020)"
+    }
+  ],
+  "model_answer_by_section": {
+    "experience": [
+      {
+        "type": "experience",
+        "payload": {
+          "company": "Acme Corp",
+          "title": "Engineer",
+          "start": "2018-01",
+          "end": "2020-01"
+        },
+        "quote": "Engineer at Acme Corp (2018 - 2020)",
+        "confidence": 0.9
+      },
+      {
+        "type": "experience",
+        "payload": {
+          "company": "Acme Corp"
+        },
+        "quote": "Engineer at Acme Corp (2018 - 2020)",
+        "confidence": 0.9
+      }
+    ]
+  },
+  "defects": [
+    "invalid_payload"
+  ]
+}
