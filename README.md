@@ -2,7 +2,7 @@
 
 AI-powered Career Assistant: агрегация вакансий из разрешённых источников, объяснимый матчинг с профилем, подготовка материалов отклика (адаптированное резюме, cover letter, ответы) с проверкой фактической достоверности. Принцип продукта — **Prepare, not Send**: система готовит, человек проверяет и отправляет сам.
 
-**Статус:** Stage 0 (проектирование) и Stage 1 (foundation: аутентификация, CI, инфраструктура) завершены. Stage 2 (Resume Intelligence + Career Profile) в работе: готовы LLM-инфраструктура, схема домена и S3/MinIO-хранилище; далее — загрузка резюме, Profile Analyzer, Facts/Profiles API. Этапы — [docs/ROADMAP.md](docs/ROADMAP.md), порядок исполнения — [docs/plan/](docs/plan/README.md).
+**Статус:** Stage 0 (проектирование) и Stage 1 (foundation: аутентификация, CI, инфраструктура) завершены. **Stage 2 backend (Resume Intelligence + Career Profile) завершён**: загрузка PDF/DOCX с парсером в изолированном subprocess, extraction фактов (rule-based `heuristic` / Mock-кассеты; реальная модель — отдельный шаг), Facts API (confirm/edit/reject), Career Profiles API (hard filters, activate), eval-харнесс с baseline gate, архитектурные тесты. Этапы — [docs/ROADMAP.md](docs/ROADMAP.md), порядок исполнения — [docs/plan/](docs/plan/README.md).
 
 ## Документация
 
@@ -111,6 +111,43 @@ make testenv-down     # остановить СВОИ сервисы после 
 и `minio` в PATH (`brew install minio`, последний OSS-релиз 2025-10-15).
 Тесты сами применяют `bootstrap.sql`, приводят базу к head и чистят таблицы.
 В CI используются service-контейнеры (postgres/redis через ECR Public).
+
+## Backend: Stage 2 — резюме → факты → профиль (UJ-1)
+
+Полный поток работает без LLM-ключей на rule-based экстракторе (`heuristic:heuristic-v1`,
+D-12): загрузка резюме → парсинг в изолированном subprocess → извлечение фактов
+(навыки + опыт, каждая цитата проверяется evidence binding'ом) → ревью человеком
+(confirm/edit/reject) → профиль охоты с hard filters и активацией.
+
+```bash
+cd backend
+make testenv-up                                        # СВОИ тестовые PG 5434 + MinIO 9010/9011
+export CP_APP_ENV=local \
+  CP_DATABASE_URL=postgresql+asyncpg://cp_app:cp_app@127.0.0.1:5434/careerpilot_test \
+  CP_MIGRATIONS_DATABASE_URL=postgresql+asyncpg://cp_migrations:cp_migrations@127.0.0.1:5434/careerpilot_test \
+  CP_REDIS_URL=redis://127.0.0.1:6380/0 \
+  CP_JWT_SECRET=dev-only-jwt-secret-0123456789abcdef0123456789 \
+  CP_RATELIMIT_HMAC_KEY=dev-only-hmac-key-0123456789abcdef0123456789 \
+  CP_STORAGE_ENDPOINT=http://127.0.0.1:9010 \
+  CP_COOKIE_SECURE=false \
+  CP_LLM_ROLES__EXTRACTION=heuristic:heuristic-v1
+uv run alembic upgrade head                            # схема (bootstrap.sql применяют тесты)
+uv run python scripts/storage_bootstrap.py             # приватный bucket (SSE-S3)
+uv run python scripts/provision_owner.py --email owner@example.com --password 'Str0ng-Passw0rd!'
+uv run uvicorn app.main:app --port 8011                # API + Swagger на /api/docs
+```
+
+Затем: `POST /api/v1/resumes` (PDF/DOCX ≤ 15 МБ) → 202 → `parsed`; факты с цитатами —
+`GET /api/v1/career-profiles/{id}/facts`; подтверждение — `PATCH /api/v1/facts/{id}`
+(`{"action":"confirm","expectedUpdatedAt":…}`); профиль — `POST/…career-profiles` +
+`POST …/activate`. Нужен Redis для login (rate limiting fail-closed); без Redis токен
+можно выпустить `encode_access(...)` в процессе. Карточки-ТЗ — [docs/plan/](docs/plan/README.md).
+
+**Ограничения Stage 2 (честно):** экстракция по умолчанию — `mock` (детерминированные
+кассеты, для тестов/eval); демо без ключей — `heuristic` (правила: только навыки и опыт,
+НЕ LLM); реальная модель — отдельный шаг (ADR-022 + чек-лист SECURITY §8); парсинг —
+только текстовый слой (без OCR); лимит памяти парсера работает на Linux (RLIMIT_AS на
+macOS не enforced); Langfuse-адаптер — каркас готов, подключение — часть B.
 
 ## License
 
