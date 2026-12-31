@@ -20,7 +20,7 @@ __all__ = [
     "ensure_default",
     "get_by_id",
     "list_by_user",
-    "update",
+    "update_fields",
 ]
 
 

@@ -115,6 +115,7 @@ EXPECTED_COLUMNS = {
         "revoked_at",
         "user_agent",
         "ip",
+        "created_at",
     },
     "audit_subjects": {"subject_id", "user_id", "created_at"},
     "audit_events": {
