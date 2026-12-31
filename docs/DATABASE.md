@@ -186,8 +186,9 @@ erDiagram
 | expires_at | timestamptz | TTL 30 дней |
 | revoked_at | timestamptz | null = активен; ротация отзывает предыдущий |
 | user_agent / ip | text / inet | аудит устройства |
+| created_at | timestamptz | время создания сессии (миграция 0004) |
 
-Индексы: `idx_refresh_tokens_user`, `idx_refresh_tokens_expires` (очистка истёкших).
+Индексы: `idx_refresh_tokens_user_id`, `idx_refresh_tokens_expires_at` (очистка истёкших).
 Правила: при реюзе отозванного токена — отозвать все токены пользователя (detector).
 
 ### 3.2 `career_profile`
@@ -200,10 +201,10 @@ erDiagram
 |---|---|---|
 | id | uuid PK | |
 | user_id | uuid FK→users CASCADE | |
-| name | text | «AI/LLM Engineer», для UI |
+| name | text | «AI/LLM Engineer», для UI; default `Default` (авто-Default при первой загрузке резюме — STAGE_2_PLAN Q-1) |
 | target_roles | jsonb | `[{"role": "AI Engineer", "seniority": "senior"}, ...]` — роли задаются свободно + seniority |
-| salary_min / salary_max | numeric | желаемая вилка; null = не указана |
-| currency | text | ISO-4217 (default `RUB`) |
+| salary_min / salary_max | integer | желаемая вилка (целые единицы валюты); null = не указана |
+| currency | text | ISO-4217; default `RUB` задаётся на уровне API (в схеме БД default нет) |
 | locations | jsonb | `[{"country": "RU", "city": "..."}, {"country": "any", "remote": true}]` |
 | work_formats | jsonb | подсеть `["remote","hybrid","onsite"]` |
 | employment_types | jsonb | `["full_time","part_time","contract","b2b"]` |
@@ -214,8 +215,9 @@ erDiagram
 | version | int | инкремент при изменении; фиксируется в job_matches для воспроизводимости |
 | is_active | boolean | один активный профиль на пользователя |
 | activated_at | timestamptz | |
+| created_at / updated_at | timestamptz | |
 
-Индексы: `uq_career_profiles_active UNIQUE(user_id) WHERE is_active`.
+Индексы: `uq_career_profiles_active UNIQUE(user_id) WHERE is_active`; `idx_profiles_user (user_id)`.
 Изменения: история не хранится построчно; `version` + `updated_at` достаточно для воспроизводимости матчей (в `job_matches` пишется profile_version).
 
 **3.2.1. Схема `hard_filters`** (jsonb, валидируется Pydantic):
@@ -237,21 +239,24 @@ erDiagram
 
 #### resumes
 
-Назначение: загруженные файлы резюме. Запись иммутабельна (новая загрузка = новая запись); содержимое — в S3.
+Назначение: загруженные файлы резюме. Файл и checksum иммутабельны (тот же файл повторно — возвращается существующая запись по checksum); `status`/`parse_error`/`parsed_at` обновляет пайплайн парсинга; содержимое — в S3.
 
 | Колонка | Тип | Описание |
 |---|---|---|
 | id | uuid PK | |
 | user_id | uuid FK→users CASCADE | |
+| career_profile_id | uuid FK→career_profiles CASCADE | not null: профиль, в который попадают факты резюме (авто-Default, Q-1). Удаление профиля каскадом удаляет его резюме и файлы — API требует confirm (D-7) |
 | file_key | text | S3: `users/{user_id}/resumes/{id}/{filename}` |
-| filename / mime_type / size_bytes | text | `application/pdf` \| `application/vnd.openxmlformats-officedocument.wordprocessingml.document`; лимит 15 МБ |
+| filename / mime_type | text | `application/pdf` \| `application/vnd.openxmlformats-officedocument.wordprocessingml.document` |
+| size_bytes | integer | лимит 15 МБ |
 | checksum_sha256 | text | дедуп повторной загрузки |
 | language | text | определённый язык документа (`ru`/`en`/...) |
 | status | enum resume_status | `uploaded → parsing → parsed` \| `failed` |
 | parse_error | jsonb | `{code, message, retried}` |
 | parsed_at | timestamptz | |
+| created_at / updated_at | timestamptz | |
 
-Индексы: `uq_resumes_user_checksum UNIQUE(user_id, checksum_sha256)` (повторная загрузка того же файла возвращает существующую запись).
+Индексы: `idx_resumes_user (user_id)`, `idx_resumes_profile (career_profile_id)`; `uq_resumes_user_checksum UNIQUE(user_id, checksum_sha256)` (повторная загрузка того же файла возвращает существующую запись).
 
 #### profile_facts
 
@@ -263,7 +268,7 @@ erDiagram
 | user_id | uuid FK→users CASCADE | денормализация для изоляции и RLS |
 | career_profile_id | uuid FK→career_profiles CASCADE | факты принадлежат профилю охоты |
 | resume_id | uuid FK→resumes CASCADE, null | null для фактов, добавленных вручную |
-| fact_type | enum fact_type | `skill` \| `position` \| `experience` \| `project` \| `education` \| `certification` \| `language` \| `achievement` |
+| fact_type | enum fact_type | Stage 2 (миграция 0003): `skill` \| `experience` \| `project` \| `education`; `position` \| `certification` \| `language` \| `achievement` — зарезервированы, добавляются миграцией при расширении экстракции |
 | payload | jsonb | нормализованное значение; схемы по типам в §3.3.1 |
 | evidence | jsonb | `[{resume_id, quote, section, page?}]`; **обязателен** при source=`llm_extraction` |
 | confidence | numeric(4,3) | 0..1 от экстрактора |
@@ -273,8 +278,9 @@ erDiagram
 | verified_at | timestamptz | |
 | valid_from / valid_to | date | для `experience`/`education` (длительности) |
 | superseded_by | uuid FK→profile_facts | цепочка при редактировании |
+| created_at / updated_at | timestamptz | |
 
-Индексы: `idx_facts_profile_type (career_profile_id, fact_type, status)`; `idx_facts_resume (resume_id)`; GIN `idx_facts_payload` (запросы по навыкам).
+Индексы: `idx_facts_profile_type (career_profile_id, fact_type)`; `idx_facts_resume (resume_id)`; GIN `idx_facts_payload` (запросы по навыкам).
 Ограничение (уровень приложения + CHECK при source='llm_extraction'): `jsonb_array_length(evidence) > 0`.
 Удаление: resume CASCADE удаляет факты этого резюме; **исключение**: факты со status=confirmed переживают удаление резюме (обновляется evidence→«источник удалён») — решение: confirmed-факты принадлежат пользователю, а не файлу. Реализуется в сервисном слое (`ON DELETE` не справится — документируем как поведение приложения).
 
@@ -620,7 +626,7 @@ erDiagram
 |---|---|---|
 | id | uuid PK | |
 | user_id | uuid FK→users CASCADE, null | |
-| purpose | text | `resume_parse` \| `match_score` \| `copilot_node` \| `embedding` \| `fact_check` \| `evaluation` |
+| purpose | text | `resume_parse` \| `match_score` \| `copilot_node` \| `embedding` \| `fact_check` \| `evaluation` — Stage 2 использует `resume_parse` и `evaluation`; `provider` — `mock` / `heuristic` (rule-based, S2.4c) / реальный провайдер после ADR-022 |
 | provider / model / prompt_version | text | |
 | tokens_in / tokens_out | int | |
 | cost_usd | numeric(10,6) | расчёт по тарифу провайдера |
